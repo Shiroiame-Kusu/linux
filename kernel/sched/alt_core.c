@@ -5800,7 +5800,8 @@ repick:
 	 * task and finish_task() hands it over. See sched_cpu_promote_level().
 	 */
 	if (expired && next != idle && rq->online) {
-		int level = sched_cpu_promote_level(cpu, next);
+		int level = sched_cpu_promote_level(cpu, next,
+						    rq->clock_task - rq->curr_arrival);
 
 		if (level >= 0) {
 			rq->promote_level = level;
@@ -6179,6 +6180,7 @@ picked:
 	is_switch = prev != next;
 	if (likely(is_switch)) {
 		next->last_ran = rq->clock_task;
+		rq->curr_arrival = rq->clock_task;
 
 		/*printk(KERN_INFO "sched: %px -> %px\n", prev, next);*/
 		rq->nr_switches++;

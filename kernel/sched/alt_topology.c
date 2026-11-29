@@ -177,8 +177,32 @@ static __always_inline void sched_clear_idle_mask(const unsigned int cpu)
  * microseconds has no use for. A task that has run a whole slice is the one
  * worth a cold cache, and its own CPU can tell that for free; one that sleeps
  * first is placed on the fastest idle core at its next wakeup anyway.
+ *
+ * "Has run a whole slice" is not what a slice expiry says, though: time_slice
+ * carries over from one run to the next, so a task that runs in short bursts
+ * still sees one expire after every slice's worth of CPU time, somewhere in
+ * the middle of a burst. @ran is how long @p has run since it was last
+ * switched in, and what the promotion goes by:
+ *
+ *  - Half a slice for a move that pays quickly: to a faster class of core, or
+ *    to a core with no busy sibling. On an idle desktop the tasks moved from
+ *    an E-core to a P-core had run a median 96 us when their carried-over
+ *    slice expired and ran 17 us more after the move; a quarter of all
+ *    promotions found their target taken, i.e. switched to the idle task and
+ *    straight back for nothing, by tasks that had run for tens of microseconds.
+ *
+ *  - SCHED_PROMOTE_MINOR_SLICES slices for a P-core to hand its task to a
+ *    U-core: the same core with a few percent more clock (5.6 against 5.4 GHz
+ *    on an i9-13980HX, and often none under load), which pays for a cold
+ *    L1/L2 only over many more milliseconds of running. These were most
+ *    promotions: 61 a second on that idle desktop, 13 of them the compositor
+ *    in the middle of a frame; under a request/response load each of them
+ *    moved a task that ran a median 625 us more.
  */
-static __always_inline int sched_cpu_promote_level(const int cpu, struct task_struct *p)
+#define SCHED_PROMOTE_MINOR_SLICES	8
+
+static __always_inline int sched_cpu_promote_level(const int cpu, struct task_struct *p,
+						   const u64 ran)
 {
 	const int topo = per_cpu(sched_cpu_topo, cpu);
 	int level = (topo & CPU_TOPOLOGY_MASK) - 1;
@@ -188,12 +212,25 @@ static __always_inline int sched_cpu_promote_level(const int cpu, struct task_st
 	if (level < 0 || 1 == p->nr_cpus_allowed || is_migration_disabled(p))
 		return -1;
 
+	if (ran < (sysctl_sched_base_slice >> 1))
+		return -1;
+
 #ifdef CONFIG_SCHED_SMT
 	/* As sched_set_idle_mask() would file @cpu: with no sibling idle, half. */
 	if (topo > CPU_TOPOLOGY_NONE &&
 	    !cpumask_intersects(cpu_smt_mask(cpu), sched_idle_mask))
 		level += 3;
 #endif
+
+	/*
+	 * The level just below a P-core's own is the U-cores' in the same
+	 * sibling state: until @p has earned that move, only the levels below
+	 * it count -- with SMT, the cores that are idle in full. The handoff in
+	 * finish_task_promote() scans below the level returned here.
+	 */
+	if (level % 3 == CPU_TOPOLOGY_PCORE - 1 &&
+	    ran < (u64)SCHED_PROMOTE_MINOR_SLICES * sysctl_sched_base_slice)
+		level--;
 
 	better = sched_bits_below(cpu_sched_prio_bitmap, level);
 	for (; better; better &= better - 1)
