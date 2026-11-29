@@ -248,6 +248,12 @@ struct rq {
 	/* Ensure that all clocks are in the same cache line */
 	u64			clock ____cacheline_aligned;
 	u64			clock_task;
+	/*
+	 * ->clock_task when ->curr was switched in: how long it has run
+	 * without a break, which is what a promotion goes by, see
+	 * sched_cpu_promote_level().
+	 */
+	u64			curr_arrival;
 
 #ifdef CONFIG_SCHED_HRTICK
 	call_single_data_t hrtick_csd;
