@@ -5446,6 +5446,17 @@ static __always_inline void migrate_preempt_task(struct task_struct *p, const in
 	update_queued_task_tick_dependency(tick_cpu);
 }
 
+/*
+ * Take this CPU's preempt_list apart: return the best task on it that may run
+ * here and beats @pick_sched_prio, and move everything else on -- tasks that
+ * cannot run here, tasks that lose to what runs here, and the candidates the
+ * returned one beat (pinned ones go back on the list).
+ *
+ * The returned task is on no list and still TASK_ON_RQ_PREEMPT with ->wake_cpu
+ * == @cpu, so whoever looks for it comes to this rq->lock, which the caller
+ * holds until it has either committed to the task (preempt_task_run()) or
+ * moved it on as well (migrate_preempt_task()).
+ */
 static __always_inline struct task_struct *pick_preempt_task(const int cpu, int pick_sched_prio)
 {
 	struct llist_head *head = this_cpu_ptr(&preempt_list);
@@ -5480,18 +5491,21 @@ static __always_inline struct task_struct *pick_preempt_task(const int cpu, int 
 			migrate_preempt_task(p, cpu);
 		}
 	}
-	if (NULL != preempt) {
-		WARN_ON_ONCE(!task_on_rq_preempt(preempt));
-		WARN_ON_ONCE(READ_ONCE(preempt->__sched_prio) != -1);
-		WRITE_ONCE(preempt->__sched_prio, -1);
-		WRITE_ONCE(preempt->on_rq, TASK_ON_RQ_QUEUED);
-		ASSERT_EXCLUSIVE_WRITER(preempt->on_rq);
-
-		if (task_cpu(preempt) != cpu)
-			set_task_cpu(preempt, cpu);
-	}
 
 	return preempt;
+}
+
+/* The task pick_preempt_task() returned is this CPU's next task. */
+static __always_inline void preempt_task_run(struct task_struct *p, const int cpu)
+{
+	WARN_ON_ONCE(!task_on_rq_preempt(p));
+	WARN_ON_ONCE(READ_ONCE(p->__sched_prio) != -1);
+	WRITE_ONCE(p->__sched_prio, -1);
+	WRITE_ONCE(p->on_rq, TASK_ON_RQ_QUEUED);
+	ASSERT_EXCLUSIVE_WRITER(p->on_rq);
+
+	if (task_cpu(p) != cpu)
+		set_task_cpu(p, cpu);
 }
 
 /*
@@ -5666,7 +5680,7 @@ static __always_inline int wakeup_srq_task(const int cpu)
 		raw_spin_unlock(lock);								\
 		if (migrated)									\
 			srq_pick_migrated(next);						\
-		goto picked;									\
+		goto picked_grq;								\
 	}											\
 	/* Nothing runnable here, or a stale bit left by a dequeue-side path. */		\
 	srq_bucket_bit_update(srq, idx);							\
@@ -5676,9 +5690,9 @@ static inline struct task_struct *pick_next_task(const int cpu, struct rq *rq, i
 {
 	struct sched_run_queue *srq = cpu_srq(cpu);
 	struct task_struct *idle = rq->idle;
-	struct task_struct *next;
+	struct task_struct *next, *preempt;
 	bool blocked = rq->block;
-	bool repicked = false, defer_to_grq = true;
+	bool repicked = false;
 	/*
 	 * Off the task itself, not cpu_prio(): a waker may have raised the
 	 * published level for the task it handed over (which must win here),
@@ -5687,7 +5701,6 @@ static inline struct task_struct *pick_next_task(const int cpu, struct rq *rq, i
 	int pick_sched_prio = blocked ? IDLE_TASK_SCHED_PRIO :
 				        task_sched_prio(rq->curr) + expired;
 	unsigned long queued;
-	int grq_prio;
 
 repick:
 	/*
@@ -5697,14 +5710,25 @@ repick:
 	 * ahead of a higher-priority one that queued in the grq meanwhile --
 	 * e.g. while a kthread held this CPU. Ties still go to the list: its
 	 * tasks were placed on, or last ran on, this CPU.
+	 *
+	 * "Holds" has to mean a task this CPU can take, though, and only the
+	 * scan below finds that out: the bitmap also has a bit for a bucket
+	 * of tasks restricted to other CPUs. So the list's best is kept in
+	 * hand until the scan has taken something better, and runs if it has
+	 * not. It used to be re-placed on the bitmap's word alone, before
+	 * the scan, which sent it to another idle CPU that read the same bit
+	 * and sent it on in turn: while one task restricted to busy CPUs
+	 * waited in the grq, every idle CPU outside its affinity passed
+	 * worse-priority tasks around instead of running them. With a nice
+	 * -10 task waiting for two busy CPUs of 24, a nice 19 task woken by a
+	 * 1 ms timer ran 88 ms late (median; 1 us without the waiter) while
+	 * the idle CPUs made 2.8M handoffs a second.
 	 */
-	queued = sched_bits_below(srq->bitmap, pick_sched_prio);
-	grq_prio = (defer_to_grq && queued) ? __ffs(queued) : pick_sched_prio;
-	if ((next = pick_preempt_task(cpu, min(pick_sched_prio, grq_prio + 1))))
-		goto picked;
+	preempt = pick_preempt_task(cpu, pick_sched_prio);
 
 	/* pick next task from schedule run queue */
-	queued = sched_bits_below(srq->bitmap, pick_sched_prio);
+	queued = sched_bits_below(srq->bitmap, preempt ? task_sched_prio(preempt) :
+							 pick_sched_prio);
 	if (queued) {
 		int idx;
 
@@ -5757,14 +5781,15 @@ repick:
 	}
 
 	/*
-	 * The grq looked better than the preempt_list but held nothing this
-	 * CPU may run (affinity). pick_preempt_task() re-placed the movable
-	 * entries it passed over; the ones it had to keep -- pinned or
-	 * migration-disabled -- must not be idled or starved next to. One-shot.
+	 * Nothing in the grq that this CPU may run beats the list's best,
+	 * whatever its bitmap said: run the list's best. (A contended bucket
+	 * was waited for above: one that beats a task that beats the current
+	 * one outranks the current one.)
 	 */
-	if (grq_prio < pick_sched_prio && !is_preempt_list_empty(cpu)) {
-		defer_to_grq = false;
-		goto repick;
+	if (preempt) {
+		preempt_task_run(preempt, cpu);
+		next = preempt;
+		goto picked;
 	}
 
 	next = blocked ? idle : rq->curr;
@@ -5831,6 +5856,17 @@ repick:
 		/*printk(KERN_INFO "sched: choose_next_task(%d) idle %px\n", cpu, next);*/
 		return idle;
 	}
+	goto picked;
+
+picked_grq:
+	/*
+	 * This CPU took something strictly better out of the grq, so the
+	 * list's best does not run here now: move it on, as
+	 * pick_preempt_task() did the rest of the list. Each such move is paid
+	 * for by a task taken out of the grq, which is what bounds them.
+	 */
+	if (preempt)
+		migrate_preempt_task(preempt, cpu);
 picked:
 #ifdef CONFIG_SCHED_HRTICK
 	/*
