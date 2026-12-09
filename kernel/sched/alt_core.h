@@ -35,7 +35,15 @@ static inline bool task_timesliced(const struct task_struct *p)
 	return !rt_task(p) || p->policy == SCHED_RR;
 }
 
-#define valid_policy(policy)	((policy) <= SCHED_IDLE)
+/*
+ * SCHED_ISO (4) and SCHED_DEADLINE (6) sit outside this set: ALT does not
+ * implement either, and accepting SCHED_ISO in particular would create a
+ * task that boost_task()/deboost_task() leave alone while its peers deboost,
+ * i.e. one that outranks ordinary work for free.
+ */
+#define valid_policy(policy)	((policy) == SCHED_NORMAL || (policy) == SCHED_BATCH || \
+				 (policy) == SCHED_FIFO || (policy) == SCHED_RR || \
+				 (policy) == SCHED_IDLE)
 
 #define task_has_dl_policy(p)	(false)
 #define dl_prio(prio)		(false)
