@@ -21,6 +21,8 @@ static inline bool is_migration_disabled(const struct task_struct *p)
 #define task_has_rt_policy(p)	(rt_policy((p)->policy))
 
 #define fair_policy(policy)	((policy) == SCHED_NORMAL || (policy) == SCHED_BATCH)
+#define idle_policy(policy)	((policy) == SCHED_IDLE)
+#define task_has_idle_policy(p)	(idle_policy((p)->policy))
 
 /*
  * Whether running out of its slice lets equal-priority tasks take over from

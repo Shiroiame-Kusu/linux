@@ -286,8 +286,16 @@ static void __setscheduler_params(struct task_struct *p,
 		__setparam_dl(p, attr);
 	else if (fair_policy(policy))
 		__setparam_fair(p, attr);
-#else	/* !CONFIG_SCHED_ALT */
-	p->static_prio = NICE_TO_PRIO(attr->sched_nice);
+#else	/* CONFIG_SCHED_ALT */
+	/*
+	 * Only the fair policies carry a user nice value, as in the fair
+	 * class.  Writing it into ->static_prio for an RT or idle policy
+	 * change would store a nice reduction the caller may not be allowed
+	 * to make -- neither policy path checks it -- and apply it on a
+	 * later SCHED_NORMAL switch.
+	 */
+	if (fair_policy(policy))
+		p->static_prio = NICE_TO_PRIO(attr->sched_nice);
 #endif /* CONFIG_SCHED_ALT */
 
 #ifndef CONFIG_SCHED_ALT
@@ -479,13 +487,17 @@ static int user_check_sched_setscheduler(struct task_struct *p,
 					 const struct sched_attr *attr,
 					 int policy, int reset_on_fork)
 {
-#ifndef CONFIG_SCHED_ALT
+	/*
+	 * The ALT scheduler keeps the nice value in ->static_prio() and uses
+	 * it for CPU share exactly like the fair class does, so an
+	 * unprivileged nice reduction has to require the same RLIMIT_NICE
+	 * permission here as it does in the fair class.
+	 */
 	if (fair_policy(policy)) {
 		if (attr->sched_nice < task_nice(p) &&
 		    !is_nice_reduction(p, attr->sched_nice))
 			goto req_priv;
 	}
-#endif /* !CONFIG_SCHED_ALT */
 
 	if (rt_policy(policy)) {
 		unsigned long rlim_rtprio = task_rlimit(p, RLIMIT_RTPRIO);
@@ -509,16 +521,18 @@ static int user_check_sched_setscheduler(struct task_struct *p,
 	 */
 	if (dl_policy(policy))
 		goto req_priv;
+#endif /* !CONFIG_SCHED_ALT */
 
 	/*
 	 * Treat SCHED_IDLE as nice 20. Only allow a switch to
 	 * SCHED_NORMAL if the RLIMIT_NICE would normally permit it.
+	 * The ALT scheduler ranks SCHED_IDLE below ordinary work, so
+	 * leaving it is a priority increase there as well.
 	 */
 	if (task_has_idle_policy(p) && !idle_policy(policy)) {
 		if (!is_nice_reduction(p, task_nice(p)))
 			goto req_priv;
 	}
-#endif /* !CONFIG_SCHED_ALT */
 
 	/* Can't change other user's priorities: */
 	if (!check_same_owner(p))
