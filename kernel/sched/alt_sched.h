@@ -49,6 +49,12 @@ extern void sched_release_group(struct task_group *tg);
  */
 #define SCHED_LEVELS		(64)
 #define IDLE_TASK_SCHED_PRIO	(MIN_SCHED_NORMAL_PRIO + NORMAL_PRIO_NUM / 2)
+/*
+ * User SCHED_IDLE tasks rank at the bottom of the NORMAL range: below every
+ * SCHED_NORMAL/SCHED_BATCH task that has not also been fully deboosted, and
+ * above the per-CPU idle task.  See task_sched_prio().
+ */
+#define USER_IDLE_SCHED_PRIO	(IDLE_TASK_SCHED_PRIO - 1)
 
 #define IDLE_TASK_PRIO		(MIN_NORMAL_PRIO + NORMAL_PRIO_NUM)
 
