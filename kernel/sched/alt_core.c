@@ -8143,12 +8143,12 @@ static void cpu_cgroup_attach(struct cgroup_taskset *tset)
 #ifdef CONFIG_GROUP_SCHED_WEIGHT
 static int sched_group_set_shares(struct task_group *tg, unsigned long shares)
 {
-	return 0;
+	return -EOPNOTSUPP;
 }
 
 static int sched_group_set_idle(struct task_group *tg, long idle)
 {
-	return 0;
+	return -EOPNOTSUPP;
 }
 
 static int cpu_shares_write_u64(struct cgroup_subsys_state *css,
@@ -8186,7 +8186,7 @@ static s64 cpu_cfs_quota_read_s64(struct cgroup_subsys_state *css,
 static int cpu_cfs_quota_write_s64(struct cgroup_subsys_state *css,
 				   struct cftype *cftype, s64 cfs_quota_us)
 {
-	return 0;
+	return -EOPNOTSUPP;
 }
 
 static u64 cpu_cfs_period_read_u64(struct cgroup_subsys_state *css,
@@ -8198,7 +8198,7 @@ static u64 cpu_cfs_period_read_u64(struct cgroup_subsys_state *css,
 static int cpu_cfs_period_write_u64(struct cgroup_subsys_state *css,
 				    struct cftype *cftype, u64 cfs_period_us)
 {
-	return 0;
+	return -EOPNOTSUPP;
 }
 
 static u64 cpu_cfs_burst_read_u64(struct cgroup_subsys_state *css,
@@ -8210,7 +8210,7 @@ static u64 cpu_cfs_burst_read_u64(struct cgroup_subsys_state *css,
 static int cpu_cfs_burst_write_u64(struct cgroup_subsys_state *css,
 				   struct cftype *cftype, u64 cfs_burst_us)
 {
-	return 0;
+	return -EOPNOTSUPP;
 }
 
 static int cpu_cfs_stat_show(struct seq_file *sf, void *v)
@@ -8228,7 +8228,7 @@ static int cpu_cfs_local_stat_show(struct seq_file *sf, void *v)
 static int cpu_rt_runtime_write(struct cgroup_subsys_state *css,
 				struct cftype *cft, s64 val)
 {
-	return 0;
+	return -EOPNOTSUPP;
 }
 
 static s64 cpu_rt_runtime_read(struct cgroup_subsys_state *css,
@@ -8240,7 +8240,7 @@ static s64 cpu_rt_runtime_read(struct cgroup_subsys_state *css,
 static int cpu_rt_period_write_uint(struct cgroup_subsys_state *css,
 				    struct cftype *cftype, u64 rt_period_us)
 {
-	return 0;
+	return -EOPNOTSUPP;
 }
 
 static u64 cpu_rt_period_read_uint(struct cgroup_subsys_state *css,
@@ -8267,14 +8267,14 @@ static ssize_t cpu_uclamp_min_write(struct kernfs_open_file *of,
 				    char *buf, size_t nbytes,
 				    loff_t off)
 {
-	return nbytes;
+	return -EOPNOTSUPP;
 }
 
 static ssize_t cpu_uclamp_max_write(struct kernfs_open_file *of,
 				    char *buf, size_t nbytes,
 				    loff_t off)
 {
-	return nbytes;
+	return -EOPNOTSUPP;
 }
 #endif /* CONFIG_UCLAMP_TASK_GROUP */
 
@@ -8355,7 +8355,7 @@ static u64 cpu_weight_read_u64(struct cgroup_subsys_state *css,
 static int cpu_weight_write_u64(struct cgroup_subsys_state *css,
 				struct cftype *cft, u64 weight)
 {
-	return 0;
+	return -EOPNOTSUPP;
 }
 
 static s64 cpu_weight_nice_read_s64(struct cgroup_subsys_state *css,
@@ -8367,7 +8367,7 @@ static s64 cpu_weight_nice_read_s64(struct cgroup_subsys_state *css,
 static int cpu_weight_nice_write_s64(struct cgroup_subsys_state *css,
 				     struct cftype *cft, s64 nice)
 {
-	return 0;
+	return -EOPNOTSUPP;
 }
 #endif /* CONFIG_GROUP_SCHED_WEIGHT */
 
@@ -8381,7 +8381,7 @@ static int cpu_max_show(struct seq_file *sf, void *v)
 static ssize_t cpu_max_write(struct kernfs_open_file *of,
 			     char *buf, size_t nbytes, loff_t off)
 {
-	return nbytes;
+	return -EOPNOTSUPP;
 }
 #endif /* CONFIG_CFS_BANDWIDTH */
 

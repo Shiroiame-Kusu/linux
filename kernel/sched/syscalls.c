@@ -588,6 +588,16 @@ recheck:
 	if (attr->sched_flags & ~(SCHED_FLAG_ALL | SCHED_FLAG_SUGOV))
 		return -EINVAL;
 
+#ifdef CONFIG_SCHED_ALT
+	/*
+	 * ALT has no per-task util clamp storage or placement. Refuse the
+	 * request instead of accepting it and dropping the values, which a
+	 * caller can only notice by reading back zeros.
+	 */
+	if (attr->sched_flags & SCHED_FLAG_UTIL_CLAMP)
+		return -EOPNOTSUPP;
+#endif /* CONFIG_SCHED_ALT */
+
 	/*
 	 * Valid priorities for SCHED_FIFO and SCHED_RR are
 	 * 1..MAX_RT_PRIO-1, valid priority for SCHED_NORMAL,
