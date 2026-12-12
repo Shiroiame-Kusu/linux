@@ -22,11 +22,18 @@
 # checked against the target's glibc and libraries before packaging; objtool
 # is rebuilt without its optional disassembler (Arch links a static libopcodes
 # that pulls in libsframe.so.3, which Debian does not ship) and without klp.
+# sign-file, which DKMS uses to sign the modules it builds, is rebuilt against
+# OpenSSL 3 (Arch's openssl-3 package) when Arch's own libcrypto is not
+# OpenSSL 3: Debian 13 has libcrypto.so.3, Arch moved to libcrypto.so.4.
 #
 # Environment:
 #   JOBS               parallel jobs (default: nproc - 2, as in the PKGBUILD)
 #   DEB_TARGET_GLIBC   newest glibc symbol version allowed in the headers
 #                      package's host programs (default: 2.41, Debian 13 / PVE 9)
+#   DEB_TARGET_OPENSSL newest OpenSSL symbol version allowed there
+#                      (default: 3.5.0, Debian 13 ships OpenSSL 3.5)
+#   OPENSSL3_PKGCONFIG directory with OpenSSL 3's libcrypto.pc
+#                      (default: /usr/lib/openssl-3/pkgconfig, pacman -S openssl-3)
 #   DEBFULLNAME, DEBEMAIL
 #                      Maintainer field (default: git user.name / user.email)
 
@@ -36,6 +43,8 @@ cd "$(dirname "$(realpath "$0")")"
 
 : "${JOBS:=$(( $(nproc) - 2 ))}"
 : "${DEB_TARGET_GLIBC:=2.41}"
+: "${DEB_TARGET_OPENSSL:=3.5.0}"
+: "${OPENSSL3_PKGCONFIG:=/usr/lib/openssl-3/pkgconfig}"
 
 # Sonames the headers package's host programs may need; all are in a
 # standard Debian 13 / PVE 9 install.
@@ -93,6 +102,7 @@ echo "==> Generating debian/"
 KDEB_PKGVERSION=$pkgver-$pkgrel KDEB_SOURCENAME=$pkgbase KDEB_CHANGELOG_DIST=trixie \
     kmake run-command KBUILD_RUN_COMMAND='+$(srctree)/scripts/package/mkdebian'
 
+rm -rf "debian/$image_pkg" "debian/$headers_pkg"
 for pkg in "$image_pkg" "$headers_pkg"; do
     echo "==> Installing files for $pkg"
     kmake -j"$JOBS" run-command KBUILD_RUN_COMMAND="+\$(srctree)/scripts/package/builddeb $pkg"
@@ -105,7 +115,20 @@ make -C tools/objtool O="$PWD/debian/objtool-deb" LLVM=1 LDFLAGS= \
     LIBOPCODES_LIBS= HAVE_XXHASH=n -j"$JOBS"
 install -m755 debian/objtool-deb/objtool "$headers_dir/tools/objtool/objtool"
 
-echo "==> Checking host programs in $headers_pkg (target glibc $DEB_TARGET_GLIBC)"
+if [[ -f $headers_dir/scripts/sign-file ]] &&
+   ! readelf -dW scripts/sign-file | grep -q '(NEEDED).*\[libcrypto\.so\.3\]'; then
+    echo "==> Rebuilding sign-file against OpenSSL 3 for the headers package"
+    [[ -f $OPENSSL3_PKGCONFIG/libcrypto.pc ]] ||
+        die "no OpenSSL 3 libcrypto.pc in $OPENSSL3_PKGCONFIG (pacman -S openssl-3)"
+    read -ra ossl3_cflags < <(PKG_CONFIG_LIBDIR=$OPENSSL3_PKGCONFIG pkg-config --cflags libcrypto)
+    read -ra ossl3_libs < <(PKG_CONFIG_LIBDIR=$OPENSSL3_PKGCONFIG pkg-config --libs libcrypto)
+    mkdir -p debian/sign-file-deb
+    clang -O2 -Wall "${ossl3_cflags[@]}" -Iscripts -Itools/include/uapi \
+        -o debian/sign-file-deb/sign-file scripts/sign-file.c "${ossl3_libs[@]}"
+    install -m755 debian/sign-file-deb/sign-file "$headers_dir/scripts/sign-file"
+fi
+
+echo "==> Checking host programs in $headers_pkg (target glibc $DEB_TARGET_GLIBC, OpenSSL $DEB_TARGET_OPENSSL)"
 bad=0
 while IFS= read -r -d '' f; do
     [[ $(head -c4 "$f") == $'\x7fELF' ]] || continue
@@ -116,11 +139,14 @@ while IFS= read -r -d '' f; do
             bad=1
         fi
     done < <(readelf -dW "$f" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
-    need=$(readelf -W --version-info "$f" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -n1)
-    if [[ -n $need ]] && [[ $(printf '%s\n' "$need" "$DEB_TARGET_GLIBC" | sort -V | tail -n1) != "$DEB_TARGET_GLIBC" ]]; then
-        echo "  $rel: needs GLIBC_$need, newer than $DEB_TARGET_GLIBC" >&2
-        bad=1
-    fi
+    for lib in GLIBC OPENSSL; do
+        [[ $lib == GLIBC ]] && max=$DEB_TARGET_GLIBC || max=$DEB_TARGET_OPENSSL
+        need=$(readelf -W --version-info "$f" | { grep -o "${lib}_[0-9][0-9.]*" || true; } | sed "s/${lib}_//" | sort -uV | tail -n1)
+        if [[ -n $need ]] && [[ $(printf '%s\n' "$need" "$max" | sort -V | tail -n1) != "$max" ]]; then
+            echo "  $rel: needs ${lib}_$need, newer than $max" >&2
+            bad=1
+        fi
+    done
 done < <(find "$headers_dir" -type f -perm -u+x -print0)
 [[ $bad == 0 ]] || die "host programs in $headers_pkg would not run on the target"
 
