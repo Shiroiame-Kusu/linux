@@ -17,26 +17,6 @@
 
 #include "cpupri.h"
 
-#ifdef CONFIG_CGROUP_SCHED
-/* task group related information */
-struct task_group {
-	struct cgroup_subsys_state css;
-
-	struct rcu_head rcu;
-	struct list_head list;
-
-	struct task_group *parent;
-	struct list_head siblings;
-	struct list_head children;
-};
-
-extern struct task_group *sched_create_group(struct task_group *parent);
-extern void sched_online_group(struct task_group *tg,
-			       struct task_group *parent);
-extern void sched_destroy_group(struct task_group *tg);
-extern void sched_release_group(struct task_group *tg);
-#endif /* CONFIG_CGROUP_SCHED */
-
 /*
  * Stop work gets rank zero, followed by exact RT priorities, BMQ,
  * user SCHED_IDLE and the CPU's idle task. The six additional CPU

@@ -897,6 +897,7 @@ menu "Scheduler features"
 
 config UCLAMP_TASK
 	bool "Enable utilization clamping for RT/FAIR tasks"
+	depends on !SCHED_ALT
 	depends on CPU_FREQ_GOV_SCHEDUTIL
 	help
 	  This feature enables the scheduler to track the clamped utilization
@@ -961,7 +962,9 @@ menuconfig SCHED_ALT
 	bool "Alternative CPU Schedulers"
 	default y
 	help
-	  This feature enable alternative CPU scheduler"
+	  Use the alternative runqueue implementation. It does not implement
+	  the CPU bandwidth and weight controller or utilization clamping.
+	  CPU accounting and cpuset affinity remain available.
 
 if SCHED_ALT
 
@@ -1187,6 +1190,7 @@ config CGROUP_WRITEBACK
 
 menuconfig CGROUP_SCHED
 	bool "CPU controller"
+	depends on !SCHED_ALT
 	default n
 	help
 	  This feature lets CPU scheduler recognize task groups and control CPU
