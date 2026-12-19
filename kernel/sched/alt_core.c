@@ -2402,7 +2402,7 @@ void sched_set_stop_task(int cpu, struct task_struct *stop)
 		lockdep_set_class(&stop->pi_lock, &stop_pi_lock);
 	}
 
-	cpu_rq(cpu)->stop = stop;
+	WRITE_ONCE(cpu_rq(cpu)->stop, stop);
 
 	if (old_stop) {
 		/*
@@ -4090,7 +4090,8 @@ static __always_inline bool preempted_by_percpu_kthread(struct rq *rq, struct ta
 {
 	struct task_struct *curr = rq->curr;
 
-	return curr != rq->stop && curr != rq->idle && (curr->flags & PF_KTHREAD) &&
+	return curr != rq->stop && curr != rq->idle && task_timesliced(curr) &&
+	       (curr->flags & PF_KTHREAD) &&
 	       1 == curr->nr_cpus_allowed && is_cpu_allowed(prev, cpu_of(rq));
 }
 
@@ -5290,8 +5291,8 @@ static void alt_sched_srq_show(struct seq_file *m, struct sched_run_queue *srq)
 {
 	int idx = find_first_bit(srq->bitmap, SCHED_QUEUE_BITS);
 
-	seq_printf(m, "grq: nr_queued %d, bitmap 0x%016lx, first bucket %d\n",
-		   grq_nr_queued_sum(), srq->bitmap[0], idx);
+	seq_printf(m, "grq: nr_queued %d, bitmap %*pb, first bucket %d\n",
+		   grq_nr_queued_sum(), SCHED_QUEUE_BITS, srq->bitmap, idx);
 
 	if (SCHED_QUEUE_BITS != idx) {
 		struct task_struct *oldest = NULL;

@@ -44,31 +44,24 @@ task_sched_prio_normal(const struct task_struct *p, const struct rq *rq)
 	return p->prio + p->boost_prio - MIN_NORMAL_PRIO;
 }
 
+static inline int task_sched_rank(const struct task_struct *p, int boost)
+{
+	if (unlikely(p->prio < MIN_NORMAL_PRIO)) {
+		if (!p->prio && p == READ_ONCE(task_rq(p)->stop))
+			return 0;
+		return p->prio + 1;
+	}
+
+	if (unlikely(p->prio == IDLE_TASK_PRIO))
+		return IDLE_TASK_SCHED_PRIO;
+	if (unlikely(p->policy == SCHED_IDLE))
+		return USER_IDLE_SCHED_PRIO;
+	return MIN_SCHED_NORMAL_PRIO + (p->prio + boost - MIN_NORMAL_PRIO) / 2;
+}
+
 static inline int task_sched_prio(const struct task_struct *p)
 {
-	int prio;
-
-	/* RT and PI-boosted tasks run before all fair tasks. */
-	if (p->prio < MIN_NORMAL_PRIO)
-		return p->prio >> 2;
-
-	prio = MIN_SCHED_NORMAL_PRIO +
-		(p->prio + p->boost_prio - MIN_NORMAL_PRIO) / 2;
-
-	/*
-	 * BMQ has no separate level for user SCHED_IDLE: left at its ordinary
-	 * nice rank, it keeps that rank while every SCHED_NORMAL/SCHED_BATCH
-	 * peer deboosts past it, so a CPU-bound idle-policy task outranks --
-	 * and starves -- all ordinary work on its CPU.  Rank it at the bottom
-	 * of the NORMAL range instead, above only the per-CPU idle task.
-	 *
-	 * This is the one rank function (bucket, placement and picker all
-	 * derive from it), so the ordering is the same everywhere.
-	 */
-	if (p->policy == SCHED_IDLE)
-		prio = USER_IDLE_SCHED_PRIO;
-
-	return prio;
+	return task_sched_rank(p, p->boost_prio);
 }
 
 static inline int task_running_nice(struct task_struct *p)
@@ -98,11 +91,7 @@ static inline void do_sched_yield_type_1(struct task_struct *p, struct rq *rq)
  */
 static inline int task_sched_prio_yielded(const struct task_struct *p)
 {
-	if (p->prio < MIN_NORMAL_PRIO)
-		return p->prio >> 2;
-	if (p->policy == SCHED_IDLE)
-		return USER_IDLE_SCHED_PRIO;
-	return MIN_SCHED_NORMAL_PRIO + (p->prio + MAX_PRIORITY_ADJ - MIN_NORMAL_PRIO) / 2;
+	return task_sched_rank(p, MAX_PRIORITY_ADJ);
 }
 
 /*

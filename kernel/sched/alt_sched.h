@@ -37,26 +37,17 @@ extern void sched_destroy_group(struct task_group *tg);
 extern void sched_release_group(struct task_group *tg);
 #endif /* CONFIG_CGROUP_SCHED */
 
-#define MIN_SCHED_NORMAL_PRIO	(25)
 /*
- * levels  : RT[0-24], NORMAL[25-56], cpu idle task[57]
- * vlevels : ecore/pcore/ucore single idle task    -- [58,60]
- *           ecore/pcore/ucore smt_group idle task -- [61,63]
- * -- BMQ --
- * NORMAL: (lower boost range 12, NICE_WIDTH 40, higher boost range 12) / 2
- * -- PDS --
- * NORMAL: SCHED_EDGE_DELTA + ((NICE_WIDTH 40) / 2)
+ * Stop work gets rank zero, followed by exact RT priorities, BMQ,
+ * user SCHED_IDLE and the CPU's idle task. The six additional CPU
+ * levels represent fully and partially idle U/P/E cores.
  */
-#define SCHED_LEVELS		(64)
-#define IDLE_TASK_SCHED_PRIO	(MIN_SCHED_NORMAL_PRIO + NORMAL_PRIO_NUM / 2)
-/*
- * User SCHED_IDLE tasks rank at the bottom of the NORMAL range: below every
- * SCHED_NORMAL/SCHED_BATCH task that has not also been fully deboosted, and
- * above the per-CPU idle task.  See task_sched_prio().
- */
-#define USER_IDLE_SCHED_PRIO	(IDLE_TASK_SCHED_PRIO - 1)
-
+#define MIN_SCHED_NORMAL_PRIO	(MAX_RT_PRIO + 1)
+#define USER_IDLE_SCHED_PRIO	(MIN_SCHED_NORMAL_PRIO + NORMAL_PRIO_NUM / 2)
+#define IDLE_TASK_SCHED_PRIO	(USER_IDLE_SCHED_PRIO + 1)
 #define IDLE_TASK_PRIO		(MIN_NORMAL_PRIO + NORMAL_PRIO_NUM)
+#define SCHED_QUEUE_BITS	IDLE_TASK_SCHED_PRIO
+#define SCHED_LEVELS		(IDLE_TASK_SCHED_PRIO + 7)
 
 /*
  * Increase resolution of nice-level calculations for 64-bit architectures.
@@ -479,9 +470,6 @@ static inline int cpu_of(const struct rq *rq)
 }
 
 extern void resched_cpu(int cpu);
-
-#define SCHED_QUEUE_BITS	(SCHED_LEVELS - 1)
-#define IDLE_TASK_PRIO		(MIN_NORMAL_PRIO + NORMAL_PRIO_NUM)
 
 /*
  * The priority maps are only three words on 64-bit. Keep variable-bound
