@@ -1573,7 +1573,7 @@ static inline void activate_task(struct task_struct *p, struct sched_run_queue *
 
 static inline bool is_cpu_allowed(struct task_struct *p, int cpu);
 static inline struct rq *wakeup_rq_trylock(struct task_struct *p, int *kick_cpu);
-static __always_inline void kick_preempt_cpu(const int cpu);
+static noinline void kick_preempt_cpu(const int cpu);
 
 static __always_inline int queued_task_tick_cpu(struct task_struct *p)
 {
@@ -1604,8 +1604,12 @@ static __always_inline int queued_task_tick_dependency_cpu(struct task_struct *p
 
 static __always_inline void update_queued_task_tick_dependency(int cpu)
 {
-	if (cpu < nr_cpu_ids)
-		sched_update_tick_dependency(cpu_rq(cpu));
+	/*
+	 * Only the rq owner may clear a dependency. A stale remote clear
+	 * could undo a concurrent pinned enqueue or a change to RT limits.
+	 */
+	if (cpu < nr_cpu_ids && tick_nohz_full_cpu(cpu) && srq_has_queued(cpu))
+		tick_nohz_dep_set_cpu(cpu, TICK_DEP_BIT_SCHED);
 }
 
 /*
@@ -4066,8 +4070,6 @@ static inline void prepare_task(struct task_struct *next)
 	WRITE_ONCE(next->on_cpu, 1);
 }
 
-static __always_inline void kick_preempt_cpu(const int cpu);
-
 /*
  * Per-CPU kthreads -- kworkers, ksoftirqd, IRQ threads -- are the usual reason
  * a running task gets preempted at all, and they are done within
@@ -4867,8 +4869,10 @@ static inline void scheduler_task_tick(struct rq *rq)
 		p->time_slice = sysctl_sched_base_slice;
 		return;
 	}
-	set_tsk_need_resched(p);
-	set_preempt_need_resched();
+	/* The 1 Hz offloaded tick runs on a housekeeping CPU. */
+	if (cpu_of(rq) == smp_processor_id() ||
+	    !is_preempt_list_empty(cpu_of(rq)) || srq_has_queued(cpu_of(rq)))
+		resched_curr(rq);
 }
 
 static u64 cpu_resched_latency(struct rq *rq)
@@ -5400,8 +5404,6 @@ static __always_inline int check_curr(struct task_struct *p, struct rq *rq)
 	return 0;
 }
 
-static __always_inline int wakeup_srq_task(const int cpu);
-
 static __always_inline bool preempt_task_can_run_on(struct task_struct *p, const int cpu)
 {
 	if (is_migration_disabled(p))
@@ -5429,13 +5431,13 @@ static void kick_irq_work_fn(struct irq_work *work)
 
 static DEFINE_PER_CPU(struct irq_work, kick_irq_work) = IRQ_WORK_INIT_HARD(kick_irq_work_fn);
 
-static __always_inline void kick_preempt_cpu(const int cpu)
+static noinline void kick_preempt_cpu(const int cpu)
 {
 	struct rq *rq = cpu_rq(cpu);
 	unsigned long flags;
 
-	sched_update_tick_dependency(rq);
 	/*
+	 * A kick always requests a pick, which refreshes tick dependencies.
 	 * irqsave: affine_move_task() kicks with IRQs enabled, and an
 	 * interrupt here that wakes a task pinned to @cpu takes this very lock
 	 * unconditionally (wakeup_rq_trylock()) -- a self-deadlock.
@@ -5479,7 +5481,7 @@ static __always_inline int preempt_task_unique_cpu(struct task_struct *p)
 	return nr_cpu_ids;
 }
 
-static __always_inline void migrate_preempt_task(struct task_struct *p, const int cpu)
+static noinline void migrate_preempt_task(struct task_struct *p, const int cpu)
 {
 	int kick_cpu, tick_cpu;
 	WARN_ON_ONCE(!task_on_rq_preempt(p));
@@ -5603,284 +5605,164 @@ static __always_inline void preempt_task_run(struct task_struct *p, const int cp
 		set_task_cpu(p, cpu);
 }
 
+static bool srq_has_remote_level(int cpu, int limit)
+{
+	int level;
+
+	for_each_set_bit(level, cpu_sched_prio_bitmap, limit)
+		if (cpumask_any_but(&cpu_sched_prio_mask[level], cpu) < nr_cpu_ids)
+			return true;
+	return false;
+}
+
+static int srq_remote_target(struct task_struct *p, int cpu, int limit)
+{
+	int level, i;
+
+	for_each_set_bit(level, cpu_sched_prio_bitmap, limit)
+		for_each_cpu_and(i, p->cpus_ptr, &cpu_sched_prio_mask[level])
+			if (i != cpu && srq_task_allowed(p, i))
+				return i;
+	return nr_cpu_ids;
+}
+
 /*
- * Scan the global run queue on behalf of a CPU that is about to go idle.
- * Kicks an eligible *other* CPU for a runnable grq task, and returns the
- * bucket index of a task that is runnable on @cpu itself (or -1 if none) so
- * the caller can re-pick rather than idle next to runnable work.
+ * After publishing idle we owe two independent answers. A remote kick
+ * for an earlier task cannot rule out a later arrival runnable locally.
+ * Once a target is known only test local eligibility in remaining buckets.
  */
-static __always_inline int wakeup_srq_task(const int cpu)
+static bool wakeup_srq_task(int cpu)
 {
 	struct sched_run_queue *srq = cpu_srq(cpu);
 	int idx, kick_cpu = nr_cpu_ids;
-	int strand_idx = -1;	/* bucket of a task runnable on @cpu; drives the re-pick */
+	bool local = false;
 
 	for_each_set_bit(idx, srq->bitmap, SCHED_QUEUE_BITS) {
-		raw_spinlock_t *lock = &srq->bucket[idx].lock;
+		struct srq_bucket *bucket = &srq->bucket[idx];
+		int limit = SCHED_LEVELS - 1 - idx;
+		bool remote;
 		struct task_struct *p;
-		unsigned long levels;
-		int preempt_idx;
-		bool can_kick;
 
-		raw_spin_lock(lock);
+		if (kick_cpu < nr_cpu_ids && !srq_may_run(srq, idx, cpu))
+			continue;
 
-		/*
-		 * Drain whenever anything has arrived. Both answers this function
-		 * owes its caller -- the kick target and strand_idx -- have to cover
-		 * newly arrived tasks and not just already-drained ones; the picker
-		 * makes the same guarantee through its refill fallback. Draining is
-		 * amortised once per task either way, and gating on the arrivals
-		 * keeps the llist_del_all() xchg off a contended cacheline when
-		 * there is nothing to move.
-		 */
+		raw_spin_lock(&bucket->lock);
 		if (!llist_empty(&srq->arrivals[idx].head))
 			srq_bucket_refill(srq, idx);
+		if (list_empty(&bucket->fifo)) {
+			srq_bucket_bit_update(srq, idx);
+			raw_spin_unlock(&bucket->lock);
+			continue;
+		}
 
-		if (unlikely(list_empty(&srq->bucket[idx].fifo))) {
-			/* Stale bitmap bit: bucket emptied by a dequeue-side path. */
+		/* Our own idle bit says nothing about remote targets. */
+		remote = kick_cpu >= nr_cpu_ids && srq_has_remote_level(cpu, limit);
+		if (!remote && !srq_may_run(srq, idx, cpu)) {
+			raw_spin_unlock(&bucket->lock);
+			continue;
+		}
+		list_for_each_entry(p, &bucket->fifo, pq_fifo) {
+			if (!local && srq_task_allowed(p, cpu))
+				local = true;
+			if (remote && kick_cpu >= nr_cpu_ids)
+				kick_cpu = srq_remote_target(p, cpu, limit);
+			if (local && (!remote || kick_cpu < nr_cpu_ids))
+				break;
+		}
+		raw_spin_unlock(&bucket->lock);
+		if (local && (!remote || kick_cpu < nr_cpu_ids))
+			break;
+	}
+	if (kick_cpu < nr_cpu_ids)
+		kick_preempt_cpu(kick_cpu);
+	return local;
+}
+
+/*
+ * Under the bucket lock, look through the old FIFO and any new arrivals
+ * in FIFO order. A miss applies only to this generation of the FIFO.
+ * Never remember a failure caused by a CPU leaving the active set.
+ */
+static struct task_struct *srq_first_allowed(struct sched_run_queue *srq, int idx, int cpu)
+{
+	struct srq_bucket *bucket = &srq->bucket[idx];
+	struct task_struct *p;
+
+	list_for_each_entry(p, &bucket->fifo, pq_fifo)
+		if (srq_task_allowed(p, cpu))
+			return p;
+
+	if (!llist_empty(&srq->arrivals[idx].head)) {
+		p = srq_bucket_refill(srq, idx);
+		if (p)
+			list_for_each_entry_from(p, &bucket->fifo, pq_fifo)
+				if (srq_task_allowed(p, cpu))
+					return p;
+	}
+
+	if (!list_empty(&bucket->fifo) && cpu_active(cpu) && !cpu_dying(cpu)) {
+		__cpumask_set_cpu(cpu, &srq->misses[idx]);
+		WRITE_ONCE(bucket->has_misses, true);
+	}
+	return NULL;
+}
+
+/*
+ * Pick from [first, limit). Never pass a contended higher-priority bucket.
+ * A still-runnable current may skip a busy equal bucket on ordinary turns.
+ */
+static struct task_struct *pick_grq(struct rq *rq, int first, int limit, bool rotate)
+{
+	struct sched_run_queue *srq = rq_srq(rq);
+	int cpu = cpu_of(rq), idx;
+
+	for (idx = sched_next_bit(srq->bitmap, limit, first); idx < limit;
+	     idx = sched_next_bit(srq->bitmap, limit, idx + 1)) {
+		struct task_struct *p;
+		raw_spinlock_t *lock;
+		bool migrated;
+
+		if (!srq_may_run(srq, idx, cpu))
+			continue;
+		lock = &srq->bucket[idx].lock;
+		if (!raw_spin_trylock(lock)) {
+			if (!rotate && !rq->block && idx >= task_sched_prio(rq->curr))
+				break;
+			raw_spin_lock(lock);
+		}
+		p = srq_first_allowed(srq, idx, cpu);
+		if (!p) {
 			srq_bucket_bit_update(srq, idx);
 			raw_spin_unlock(lock);
 			continue;
 		}
 
-		/*
-		 * Bucket @idx can preempt exactly those CPUs sitting at a level
-		 * below its own -- the candidate rule __wakeup_rq_trylock() uses.
-		 * Reading that off the shared level masks is what removes the old
-		 * scan's O(queued x nr_cpus) remote cpu_prio() cacheline reads.
-		 *
-		 * Affinity still varies per task, though: a restricted head can
-		 * yield no candidate where a later same-priority task does. Walk
-		 * until one is found, exactly as the old scan did, and accumulate
-		 * strand_idx along the way -- narrowing either to the head alone
-		 * would let the caller idle next to work it could have run. No
-		 * staleness check is needed on a FIFO entry: membership only
-		 * ever changes under the bucket lock, which we hold.
-		 */
-		preempt_idx = SCHED_LEVELS - 1 - idx;
-		levels = sched_bits_below(cpu_sched_prio_bitmap, preempt_idx);
-		can_kick = levels != 0;
-
-		list_for_each_entry(p, &srq->bucket[idx].fifo, pq_fifo) {
-			unsigned long bits;
-
-			if (strand_idx < 0 && srq_task_allowed(p, cpu))
-				strand_idx = idx;
-
-			for (bits = levels; bits; bits &= bits - 1) {
-				int i;
-
-				for_each_cpu_and(i, p->cpus_ptr, cpu_sched_prio_mask + __ffs(bits)) {
-					if (i == cpu || !srq_task_allowed(p, i))
-						continue;
-					kick_cpu = i;
-					break;
-				}
-				if (kick_cpu < nr_cpu_ids)
-					break;
-			}
-
-			/*
-			 * Stop once both answers are settled. @can_kick is a
-			 * property of the bucket, not of @p: with no level set
-			 * below @idx there is no preemptable CPU for anything
-			 * in here, so strand_idx is all the walk can still
-			 * learn. That is the loaded case -- exactly when the
-			 * bucket is long -- and without this the walk would
-			 * drag it through the lock in full for nothing.
-			 */
-			if (kick_cpu < nr_cpu_ids || (strand_idx >= 0 && !can_kick))
-				break;
-		}
-
+		list_del_init(&p->pq_fifo);
+		migrated = task_cpu(p) != cpu;
+		if (migrated)
+			srq_pick_set_cpu(p, cpu);
+		WRITE_ONCE(p->__sched_prio, -1);
+		this_cpu_dec(grq_nr_queued);
+		srq_bucket_bit_update(srq, idx);
 		raw_spin_unlock(lock);
-
-		/*
-		 * The same test retires the whole scan, for the same reason:
-		 * @can_kick only shrinks as @idx rises, since a larger @idx
-		 * tests a strictly shorter prefix of the level bitmap. No later
-		 * bucket can offer a kick target once this one cannot, and
-		 * strand_idx is already answered -- the caller only tests its
-		 * sign, so a later bucket could not improve it. Under load that
-		 * is one contended bucket lock on the path to idle instead of
-		 * one per set bit.
-		 */
-		if (kick_cpu < nr_cpu_ids || (strand_idx >= 0 && !can_kick))
-			break;
+		if (migrated)
+			srq_pick_migrated(p);
+		return p;
 	}
-
-	if (kick_cpu < nr_cpu_ids)
-		kick_preempt_cpu(kick_cpu);
-
-	/* >= 0 bucket of a task runnable on @cpu itself; caller should re-pick */
-	return strand_idx;
+	return NULL;
 }
 
-/*
- * Pick the oldest eligible task from a grq bucket, holding its lock.
- *
- * The producer stack, arrivals[], is LIFO (llist_add() prepends), so reading
- * FIFO order out of it meant walking to its tail -- unconditionally O(bucket
- * length) on every pick, with no early exit, and bucket length is exactly
- * what oversubscription grows. Every same-nice CPU-bound task converges into
- * one bucket, so that walk was the whole scheduler serialising on one lock.
- *
- * The consumer FIFO, bucket[].fifo, inverts the query: its head is the oldest
- * task, so the oldest *eligible* task is the first hit walking forward, and
- * the walk stops on entry one. It only fails on tasks restricted to a subset of
- * CPUs -- tasks pinned to exactly one CPU never reach the grq at all, they
- * are diverted to the per-CPU preempt lists.
- */
-#define PQ_PICK_TASK										\
-{												\
-	struct list_head *fifo = &srq->bucket[idx].fifo;					\
-	struct task_struct *cand = NULL;							\
-	struct task_struct *p;									\
-												\
-	if (list_empty(fifo))									\
-		srq_bucket_refill(srq, idx);							\
-												\
-	list_for_each_entry(p, fifo, pq_fifo)							\
-		if (srq_task_allowed(p, cpu)) {							\
-			cand = p;								\
-			break;									\
-		}										\
-												\
-	if (!cand && !llist_empty(&srq->arrivals[idx].head)) {					\
-		/*										\
-		 * The FIFO holds only tasks restricted away from @cpu; arrivals	\
-		 * behind them may still be runnable here. Resume at the first of	\
-		 * them rather than re-walking the ineligible ones.			\
-		 */										\
-		p = srq_bucket_refill(srq, idx);						\
-												\
-		if (p)										\
-			list_for_each_entry_from(p, fifo, pq_fifo)				\
-				if (srq_task_allowed(p, cpu)) {					\
-					cand = p;						\
-					break;							\
-				}								\
-	}											\
-												\
-	if (cand) {										\
-		const bool migrated = task_cpu(cand) != cpu;					\
-												\
-		list_del_init(&cand->pq_fifo);							\
-		next = cand;									\
-		if (migrated)									\
-			srq_pick_set_cpu(next, cpu);						\
-		WRITE_ONCE(next->__sched_prio, -1);						\
-		this_cpu_dec(grq_nr_queued);							\
-		srq_bucket_bit_update(srq, idx);						\
-		raw_spin_unlock(lock);								\
-		if (migrated)									\
-			srq_pick_migrated(next);						\
-		goto picked_grq;								\
-	}											\
-	/* Nothing runnable here, or a stale bit left by a dequeue-side path. */		\
-	srq_bucket_bit_update(srq, idx);							\
-}
-
-static inline struct task_struct *pick_next_task(const int cpu, struct rq *rq, int expired)
+static inline struct task_struct *pick_next_task(int cpu, struct rq *rq, int expired)
 {
-	struct sched_run_queue *srq = cpu_srq(cpu);
-	struct task_struct *idle = rq->idle;
-	struct task_struct *next, *preempt;
-	bool blocked = rq->block;
-	bool repicked = false;
-	/*
-	 * Off the task itself, not cpu_prio(): a waker may have raised the
-	 * published level for the task it handed over (which must win here),
-	 * and an expiring task has just been deboosted by check_curr().
-	 */
-	int pick_sched_prio = blocked ? IDLE_TASK_SCHED_PRIO :
-				        task_sched_prio(rq->curr) + expired;
-	unsigned long queued;
+	struct task_struct *idle = rq->idle, *next, *preempt;
+	bool blocked = rq->block, repicked = false;
+	int limit = blocked ? IDLE_TASK_SCHED_PRIO : task_sched_prio(rq->curr) + expired;
 
 repick:
-	/*
-	 * The preempt_list only wins if the grq holds nothing better. Wakeup
-	 * placement and sticky preemption (finish_task()) both park tasks
-	 * there, and letting it win unconditionally would run a parked task
-	 * ahead of a higher-priority one that queued in the grq meanwhile --
-	 * e.g. while a kthread held this CPU. Ties still go to the list: its
-	 * tasks were placed on, or last ran on, this CPU.
-	 *
-	 * "Holds" has to mean a task this CPU can take, though, and only the
-	 * scan below finds that out: the bitmap also has a bit for a bucket
-	 * of tasks restricted to other CPUs. So the list's best is kept in
-	 * hand until the scan has taken something better, and runs if it has
-	 * not. It used to be re-placed on the bitmap's word alone, before
-	 * the scan, which sent it to another idle CPU that read the same bit
-	 * and sent it on in turn: while one task restricted to busy CPUs
-	 * waited in the grq, every idle CPU outside its affinity passed
-	 * worse-priority tasks around instead of running them. With a nice
-	 * -10 task waiting for two busy CPUs of 24, a nice 19 task woken by a
-	 * 1 ms timer ran 88 ms late (median; 1 us without the waiter) while
-	 * the idle CPUs made 2.8M handoffs a second.
-	 */
-	preempt = pick_preempt_task(cpu, pick_sched_prio);
-
-	/* pick next task from schedule run queue */
-	queued = sched_bits_below(srq->bitmap, preempt ? task_sched_prio(preempt) :
-							 pick_sched_prio);
-	if (queued) {
-		int idx;
-
-		/*
-		 * Buckets must be examined strictly in priority order: the old
-		 * scheme trylocked every bucket and deferred contended ones to
-		 * a second locking pass, so a busy high-priority bucket could
-		 * be bypassed in favor of lower-priority work -- a transient
-		 * priority inversion on every pick that raced a bucket lock
-		 * (RT behind nice-0). Trylock while uncontended; on the first
-		 * contended bucket fall through to plain locking from that
-		 * point on. Bucket hold times are short (an amortised O(1) pop
-		 * off the consumer FIFO), so waiting beats picking the wrong
-		 * task.
-		 */
-		for (; queued; queued &= queued - 1) {
-			raw_spinlock_t	*lock;
-
-			idx = __ffs(queued);
-			lock = &srq->bucket[idx].lock;
-			if (!raw_spin_trylock(lock))
-				break;
-			PQ_PICK_TASK;
-			raw_spin_unlock(lock);
-		}
-
-		/*
-		 * ... but only wait when something here is owed the CPU: it is
-		 * going idle, or the contended bucket outranks what it runs. A
-		 * CPU whose current task stays runnable and is only offered a
-		 * peer (slice expiry, sched_yield()) keeps that task instead:
-		 * the bucket's lock holder is popping that very FIFO, so the
-		 * peer is being served, and every later bucket is no better.
-		 * Waiting made every yield on every CPU queue on one lock as
-		 * soon as runnable peers outnumbered CPUs: 26 yielding threads
-		 * on 24 CPUs managed 4.7M yields/s against 57.6M for 24, and
-		 * at 48 threads 79% of all cycles spun here.
-		 */
-		if (queued && (blocked || idx < task_sched_prio(rq->curr))) {
-			for (; queued; queued &= queued - 1) {
-				raw_spinlock_t	*lock;
-
-				idx = __ffs(queued);
-				lock = &srq->bucket[idx].lock;
-				raw_spin_lock(lock);
-				PQ_PICK_TASK;
-				raw_spin_unlock(lock);
-			}
-		}
-	}
-
-	/*
-	 * Nothing in the grq that this CPU may run beats the list's best,
-	 * whatever its bitmap said: run the list's best. (A contended bucket
-	 * was waited for above: one that beats a task that beats the current
-	 * one outranks the current one.)
-	 */
+	preempt = pick_preempt_task(cpu, limit);
+	next = pick_grq(rq, 0, preempt ? task_sched_prio(preempt) : limit, false);
+	if (next)
+		goto picked_grq;
 	if (preempt) {
 		preempt_task_run(preempt, cpu);
 		next = preempt;
@@ -5926,25 +5808,11 @@ repick:
 			 * have to come back. finish_task_promote() takes this
 			 * look at the grq instead, once that task is placed.
 			 */
-			if (rq->promote_level < 0 && srq_has_queued(cpu)) {
-				int sidx = wakeup_srq_task(cpu);
-
-				/*
-				 * A task became runnable on THIS cpu in the race window
-				 * after the grq scan above, and no cpu picked it up
-				 * (wakeup_srq_task() excludes the current cpu, so when
-				 * this is the only eligible cpu nobody is kicked). Do not
-				 * idle next to runnable work: re-pick once across all
-				 * buckets -- a cpu about to idle may run any priority.
-				 * One-shot via @repicked so it cannot livelock; if the
-				 * task was meanwhile taken by another cpu the re-scan
-				 * finds nothing and we idle as before.
-				 */
-				if (sidx >= 0 && !repicked) {
-					repicked = true;
-					pick_sched_prio = SCHED_QUEUE_BITS;
-					goto repick;
-				}
+			if (rq->promote_level < 0 && srq_has_work(rq_srq(rq)) &&
+			    wakeup_srq_task(cpu) && !repicked) {
+				repicked = true;
+				limit = SCHED_QUEUE_BITS;
+				goto repick;
 			}
 		}
 
@@ -5987,7 +5855,7 @@ picked:
 	 */
 	if (next->time_slice < (s64)TICK_NSEC && task_timesliced(next) &&
 	    hrtick_enabled(rq) &&
-	    (sched_bits_below(srq->bitmap, task_sched_prio(next) + 1) ||
+	    (srq_has_below(cpu, task_sched_prio(next) + 1) ||
 	     !is_preempt_list_empty(cpu)))
 		hrtick_start(rq, next->time_slice);
 #endif
@@ -6055,7 +5923,7 @@ int yield_to_task(struct task_struct *p)
 		if (!is_cpu_allowed(p, cpu) || prio > task_sched_prio_yielded(curr))
 			goto out;
 
-		handoff = !sched_bits_below(srq->bitmap, prio);
+		handoff = !srq_has_below(cpu, prio);
 		if (handoff) {
 			raw_spinlock_t *lock = &srq->bucket[idx].lock;
 			bool dequeued;
@@ -6248,7 +6116,7 @@ static void __sched notrace __schedule(int sched_mode)
 	 */
 	prev_state = READ_ONCE(prev->__state);
 	if (sched_mode == SM_IDLE) {
-		if (!srq_has_queued(cpu) && is_preempt_list_empty(cpu)) {
+		if (!srq_has_work(rq_srq(rq)) && is_preempt_list_empty(cpu)) {
 			next = prev;
 			goto picked;
 		}

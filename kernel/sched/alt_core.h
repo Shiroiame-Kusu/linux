@@ -237,7 +237,14 @@ struct task_struct *srq_bucket_refill(struct sched_run_queue *srq, const int idx
 {
 	struct list_head *fifo = &srq->bucket[idx].fifo;
 	struct list_head *anchor = fifo->prev;
-	struct llist_node *node = llist_del_all(&srq->arrivals[idx].head);
+	struct llist_node *node;
+
+	/* Order invalidation before the xchg observed by srq_may_run(). */
+	if (srq->bucket[idx].has_misses) {
+		cpumask_clear(&srq->misses[idx]);
+		WRITE_ONCE(srq->bucket[idx].has_misses, false);
+	}
+	node = llist_del_all(&srq->arrivals[idx].head);
 
 	while (node) {
 		struct task_struct *p = llist_entry(node, struct task_struct, pq_node);

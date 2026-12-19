@@ -532,6 +532,7 @@ static inline unsigned long sched_bits_below(const unsigned long *map, unsigned 
 struct srq_bucket {
 	raw_spinlock_t		lock;
 	struct list_head	fifo;
+	bool			has_misses;
 } ____cacheline_aligned;
 
 /*
@@ -546,6 +547,8 @@ struct srq_arrivals {
 struct sched_run_queue {
 	struct srq_bucket	bucket[SCHED_QUEUE_BITS];
 	struct srq_arrivals	arrivals[SCHED_QUEUE_BITS];
+	/* CPUs that exhausted the current FIFO with no eligible task. */
+	cpumask_t		misses[SCHED_QUEUE_BITS];
 	/*
 	 * The bitmap is read by every pick on every CPU and RMW'd on
 	 * bucket-emptiness transitions. It is also the grq's "anything
@@ -586,10 +589,48 @@ static inline struct sched_run_queue *rq_srq(struct rq *rq)
  * srq_bucket_bit_update()'s clear-and-recheck -- kicks an idle CPU when it
  * finds a late arrival, so a CPU entering idle on a stale "empty" is woken.
  */
-static inline bool srq_has_queued(const int cpu)
+static inline bool srq_has_work(const struct sched_run_queue *srq)
 {
-	BUILD_BUG_ON(SCHED_QUEUE_BITS > BITS_PER_LONG);
-	return READ_ONCE(cpu_srq(cpu)->bitmap[0]) & BITMAP_LAST_WORD_MASK(SCHED_QUEUE_BITS);
+	unsigned long pending = 0;
+	int i;
+
+	/* Fixed size and only three words on 64-bit. */
+	for (i = 0; i < ARRAY_SIZE(srq->bitmap); i++)
+		pending |= READ_ONCE(srq->bitmap[i]);
+
+	return pending != 0;
+}
+
+/*
+ * A deletion cannot turn an ineligible FIFO entry into a candidate. New
+ * arrivals bypass cached misses and a refill clears them before detaching
+ * its stack. Affinity changes dequeue and republish through that stack.
+ */
+static inline bool srq_may_run(struct sched_run_queue *srq, int idx, int cpu)
+{
+	if (!READ_ONCE(srq->bucket[idx].has_misses))
+		return true;
+	/* Pair with the refill xchg before consuming the cached miss. */
+	if (smp_load_acquire(&srq->arrivals[idx].head.first))
+		return true;
+	return !cpumask_test_cpu(cpu, &srq->misses[idx]);
+}
+
+static inline bool srq_has_below(int cpu, int limit)
+{
+	struct sched_run_queue *srq = cpu_srq(cpu);
+	int idx;
+
+	for (idx = sched_next_bit(srq->bitmap, limit, 0); idx < limit;
+	     idx = sched_next_bit(srq->bitmap, limit, idx + 1))
+		if (srq_may_run(srq, idx, cpu))
+			return true;
+	return false;
+}
+
+static inline bool srq_has_queued(int cpu)
+{
+	return srq_has_below(cpu, SCHED_QUEUE_BITS);
 }
 
 extern unsigned int nr_uninterruptible(void);
