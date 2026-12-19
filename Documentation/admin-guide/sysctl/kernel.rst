@@ -1285,6 +1285,14 @@ it by IPI once the task is off it, so the waker can go on at once.
   1 - Queue it when that CPU is switching to idle, otherwise wait.
   2 - Always queue it. (default)
 
+sched_yield_to
+==============
+
+LFBMQ only. With the default value of 1, yield_to() can hand a turn to
+an eligible waiting task on the caller's CPU. A higher-priority task that
+can run here still takes precedence. Setting this to 0 disables directed
+yields. The yield_type setting must also be nonzero.
+
 sched_util_clamp_min
 ====================
 
@@ -1764,11 +1772,10 @@ is 10 seconds.
 The softlockup threshold is (``2 * watchdog_thresh``). Setting this
 tunable to zero will disable lockup detection altogether.
 
-yield_type:
-===========
+yield_type
+==========
 
-BMQ/PDS CPU scheduler only. This determines what type of yield calls
-to sched_yield() will be performed.
-
-  0 - No yield.
-  1 - Requeue task. (default)
+LFBMQ only. A value of 0 makes the sched_yield() system call return
+immediately. The default of 1 forfeits the remaining slice so equal-ranked
+peers can run. Non-RT callers also give up their boost. The legacy value
+2 behaves like 1. Kernel-internal yield() retains its scheduling point.
