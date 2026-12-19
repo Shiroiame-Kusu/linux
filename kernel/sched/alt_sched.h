@@ -170,6 +170,15 @@ static_assert(WF_TTWU == SD_BALANCE_WAKE);
 #define ENQUEUE_INITIAL		0x00080000
 #define ENQUEUE_RQ_SELECTED	0x00100000
 
+/* Pinned residents are serialized by rq->lock. Remote ingress stays lockless. */
+struct alt_local_queue {
+	DECLARE_BITMAP(bitmap, SCHED_QUEUE_BITS);
+	DECLARE_BITMAP(won_tie, SCHED_QUEUE_BITS);
+	unsigned int nr;
+	unsigned int best;
+	struct task_struct *head[SCHED_QUEUE_BITS];
+};
+
 struct rq;
 struct cpuidle_state;
 
@@ -295,6 +304,7 @@ struct rq {
 	cpumask_var_t		scratch_mask;
 	/* Remote I/O completions update the blocking CPU's count. */
 	atomic_t		nr_iowait;
+	struct alt_local_queue	local ____cacheline_aligned;
 };
 
 extern unsigned int sysctl_sched_base_slice;
@@ -554,7 +564,8 @@ DECLARE_PER_CPU_SHARED_ALIGNED(struct llist_head, preempt_list);
 
 static inline bool is_preempt_list_empty(const int cpu)
 {
-	return llist_empty(per_cpu_ptr(&preempt_list, cpu));
+	return !READ_ONCE(cpu_rq(cpu)->local.nr) &&
+	       llist_empty(per_cpu_ptr(&preempt_list, cpu));
 }
 
 /*

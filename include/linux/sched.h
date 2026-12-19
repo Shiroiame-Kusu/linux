@@ -901,8 +901,8 @@ struct task_struct {
 	 * GRQ bucket membership has two representations: the lock-free
 	 * producer stack (pq_node on srq->arrivals[].head) and the consumer
 	 * FIFO (pq_fifo on srq->bucket[].fifo) the pick drains it into. A
-	 * task is in exactly one of them, so under the bucket lock a non-empty
-	 * pq_fifo is the discriminator -- see SRQ_DEQUEUE_TASK().
+	 * task in the GRQ has exactly one of them. Local pinned waiters
+	 * reuse pq_fifo under their rq lock with __sched_prio == -1.
 	 */
 	struct list_head		pq_fifo;
 #ifdef CONFIG_SCHED_BMQ
@@ -910,6 +910,7 @@ struct task_struct {
 #endif /* CONFIG_SCHED_BMQ */
 	/* Allowed on every CPU when queued in the grq, see SRQ_ENQUEUE_TASK(). */
 	bool				pq_any_cpu;
+	s16				local_prio;	/* -1 outside the pinned FIFO */
 	u64				last_ran;
 	s64				time_slice;
 #ifdef CONFIG_SCHED_PDS

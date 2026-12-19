@@ -336,25 +336,15 @@ EXPORT_SYMBOL(__trace_set_current_state);
  * p->on_rq <- { 0, 1 = TASK_ON_RQ_QUEUED, 2 = TASK_ON_RQ_MIGRATING,
  *	       11 = TASK_ON_RQ_WAKING, 12 = TASK_ON_RQ_PREEMPT }:
  *
- *   is set by activate_task() and cleared by deactivate_task()/block_task(),
- *   under rq->lock. Non-zero indicates the task is runnable, the special
- *   ON_RQ_MIGRATING state is used for migration without holding both
- *   rq->locks. It indicates task_cpu() is not stable, see task_rq_lock().
- *   TASK_ON_RQ_WAKING and TASK_ON_RQ_PREEMPT are transient wakeup/preemption
- *   states owned by cpu_rq(p->wake_cpu); PREEMPT means pq_node is linked in
- *   that CPU's preempt_list.
+ *   PREEMPT belongs to cpu_rq(p->wake_cpu). A task may be in ingress,
+ *   on the pinned FIFO, or held by the picker under that rq lock.
+ *   MIGRATING describes a detached task being modified under pi_lock.
  *
- *   Additionally it is possible to be ->on_rq but still be considered not
- *   runnable when p->se.sched_delayed is true. These tasks are on the runqueue
- *   but will be dequeued as soon as they get picked again. See the
- *   task_is_runnable() helper.
+ * p->__sched_prio <- { -1, [0, SCHED_QUEUE_BITS) }:
  *
- * p->__sched_prio <- { -1, [0, SCHED_LEVELS) }:
- *
- *   is SRQ/GRQ membership metadata for pq_node reuse. Non-negative values mean
- *   pq_node is linked in SRQ/GRQ at that index. -1 means pq_node is detached or
- *   owned elsewhere, including running, blocked, preempt_list, and freshly
- *   picked transient states.
+ *   Non-negative values identify the GRQ bucket through producer enqueue,
+ *   arrival stack and consumer FIFO. Local FIFO ownership is instead
+ *   identified by p->local_prio. Both indices are -1 for a running task.
  *
  * p->on_cpu <- { 0, 1 }:
  *
@@ -1867,6 +1857,71 @@ static __always_inline bool srq_task_allowed(struct task_struct *p, int cpu)
 	return (p->pq_any_cpu && cpu_active(cpu)) || is_cpu_allowed(p, cpu);
 }
 
+/*
+ * Each pinned FIFO is a circular list anchored by its first task. A
+ * singleton keeps its initialized pq_fifo unchanged. This both halves
+ * the array of heads and avoids list operations on two-task switches.
+ * local_prio identifies membership even when list_empty() is true.
+ */
+static void local_enqueue(struct rq *rq, struct task_struct *p, int prio)
+{
+	struct alt_local_queue *q = &rq->local;
+	struct task_struct *head = q->head[prio];
+
+	lockdep_assert_held(&rq->lock);
+	WARN_ON_ONCE(p->local_prio != -1 || p->__sched_prio != -1);
+	p->local_prio = prio;
+	if (head) {
+		list_add_tail(&p->pq_fifo, &head->pq_fifo);
+	} else {
+		q->head[prio] = p;
+		__set_bit(prio, q->bitmap);
+		if (!q->nr || prio < q->best)
+			q->best = prio;
+	}
+	WRITE_ONCE(q->nr, q->nr + 1);
+}
+
+static void local_dequeue(struct rq *rq, struct task_struct *p)
+{
+	struct alt_local_queue *q = &rq->local;
+	int prio = p->local_prio;
+
+	lockdep_assert_held(&rq->lock);
+	if (list_empty(&p->pq_fifo)) {
+		q->head[prio] = NULL;
+		__clear_bit(prio, q->bitmap);
+		if (q->nr > 1 && prio == q->best)
+			q->best = sched_next_bit(q->bitmap, SCHED_QUEUE_BITS, prio + 1);
+	} else {
+		if (q->head[prio] == p)
+			q->head[prio] = list_next_entry(p, pq_fifo);
+		list_del_init(&p->pq_fifo);
+	}
+	p->local_prio = -1;
+	WRITE_ONCE(q->nr, q->nr - 1);
+}
+
+static void local_move_first(struct rq *rq, struct task_struct *p)
+{
+	struct task_struct **head = &rq->local.head[p->local_prio];
+
+	if (*head != p) {
+		list_move_tail(&p->pq_fifo, &(*head)->pq_fifo);
+		*head = p;
+	}
+}
+
+static inline void queue_preempt_locked(struct rq *rq, struct task_struct *p, int prio)
+{
+	int cpu = cpu_of(rq);
+
+	if ((p->nr_cpus_allowed == 1 || is_migration_disabled(p)) && is_cpu_allowed(p, cpu))
+		local_enqueue(rq, p, prio);
+	else
+		llist_add(&p->pq_node, per_cpu_ptr(&preempt_list, cpu));
+}
+
 static inline void mm_update_cpus_allowed(struct mm_struct *mm, const cpumask_t *affmask);
 
 static inline void
@@ -1875,6 +1930,20 @@ set_cpus_allowed_common(struct task_struct *p, struct affinity_context *ctx)
 	cpumask_copy(&p->cpus_mask, ctx->new_mask);
 	p->nr_cpus_allowed = cpumask_weight(ctx->new_mask);
 	mm_update_cpus_allowed(p->mm, ctx->new_mask);
+
+	/*
+	 * An affinity change may invalidate even a low-ranked resident.
+	 * Return it to ingress so the next pick re-places it unconditionally.
+	 */
+	if (task_on_rq_preempt(p) && !is_migration_disabled(p)) {
+		struct rq *rq = task_rq(p);
+
+		if (p->local_prio >= 0) {
+			local_dequeue(rq, p);
+			llist_add(&p->pq_node, per_cpu_ptr(&preempt_list, cpu_of(rq)));
+		}
+		resched_curr(rq);
+	}
 
 	/*
 	 * Swap in a new user_cpus_ptr if SCA_USER flag set
@@ -2250,50 +2319,32 @@ static inline struct rq *wakeup_rq_trylock(struct task_struct *p, int *kick_cpu)
 	return __wakeup_rq_trylock(p, sched_prio, -1, kick_cpu);
 }
 
-/* Queue @p, on no list at the moment, on @rq's preempt_list; holds rq->lock. */
-static __always_inline void preempt_list_add_locked(struct task_struct *p, struct rq *rq)
+/* Called with the destination rq locked and @p detached. */
+static void preempt_list_add_locked(struct task_struct *p, struct rq *rq)
 {
-	int cpu = cpu_of(rq);
+	int cpu = cpu_of(rq), prio;
+	bool outranks;
 
 	WRITE_ONCE(p->wake_cpu, cpu);
 	WARN_ON_ONCE(READ_ONCE(p->__sched_prio) != -1);
-	WRITE_ONCE(p->__sched_prio, -1);
 	if (task_cpu(p) != cpu)
 		set_task_cpu(p, cpu);
+	/* A rebound stopper is identified by the new CPU's rq. */
+	prio = task_sched_prio(p);
+	outranks = prio < READ_ONCE(cpu_prio(cpu));
 	WRITE_ONCE(p->on_rq, TASK_ON_RQ_PREEMPT);
 	ASSERT_EXCLUSIVE_WRITER(p->on_rq);
-	llist_add(&p->pq_node, per_cpu_ptr(&preempt_list, cpu));
+	queue_preempt_locked(rq, p, prio);
 
-	/*
-	 * Only preempt when @p outranks the running task, mirroring
-	 * ttwu_runnable() and the __wakeup_rq_trylock() candidate rule.
-	 * Pinned tasks land here unconditionally, so without this check
-	 * every per-CPU kthread wakeup forced a full (and fruitless)
-	 * __schedule() on the target -- pick_preempt_task() would just
-	 * requeue @p and resume the higher/equal-priority current.
-	 * Pickup stays guaranteed: pick_preempt_task() drains the list on
-	 * the next natural __schedule() (slice expiry at the tick for a
-	 * normal current; an RT current legitimately shields lower
-	 * priorities until it blocks).
-	 */
-	if (rq->curr == rq->idle ||
-	    task_sched_prio(p) < READ_ONCE(cpu_prio(cpu)))
+	if (rq->curr == rq->idle || outranks)
 		resched_curr(rq);
+	else
+		/* An equal RR peer may arrive after the local tick stopped. */
+		sched_update_tick_dependency(rq);
 
-	/*
-	 * Publish the CPU at @p's level now, as __schedule() would once it
-	 * runs @p. Until then the CPU still looked idle (or busy with
-	 * something @p outranks), so every waker in that window chose the
-	 * same target, and its pick_preempt_task() had to re-place all but
-	 * one through another full scan each. If @p is not the one run
-	 * after all, __schedule() moves the level on again whether or not
-	 * the CPU switches. We hold this rq->lock, which is all
-	 * update_sched_cpu_prio() asks for. An offline rq is in no level,
-	 * and the level it rejoins at comes from cpu_prio(), so leave that
-	 * tracking its current task.
-	 */
-	if (rq->online && task_sched_prio(p) < READ_ONCE(cpu_prio(cpu)))
-		update_sched_cpu_prio(cpu, task_sched_prio(p));
+	/* Reserve the target before another waker chooses it. */
+	if (rq->online && outranks)
+		update_sched_cpu_prio(cpu, prio);
 }
 
 static __always_inline void preempt_on_rq_locked(struct task_struct *p, struct rq *rq)
@@ -3032,7 +3083,7 @@ static int ttwu_runnable(struct task_struct *p, int wake_flags)
 			/*
 			 * task_cpu(p) changed in the read->lock window: a
 			 * concurrent lock-free pick/preempt (pick_next_task()'s
-			 * SRQ dequeue, pick_preempt_task(), preempt_on_rq_locked())
+			 * SRQ dequeue, drain_preempt_list(), preempt_on_rq_locked())
 			 * re-homed @p while p->on_rq stayed != 0 -- set_task_cpu()
 			 * does not pass through on_rq==0/MIGRATING. We locked the
 			 * stale rq, which does NOT serialize against the
@@ -3710,6 +3761,7 @@ static inline void __sched_fork(u64 clone_flags, struct task_struct *p)
 	p->pq_node.next			= NULL;
 	INIT_LIST_HEAD(&p->pq_fifo);
 	p->__sched_prio			= -1;
+	p->local_prio			= -1;
 
 #ifdef CONFIG_SCHEDSTATS
 	/* Even if schedstat is disabled, there should not be garbage */
@@ -4081,7 +4133,7 @@ static inline void prepare_task(struct task_struct *next)
  *
  * So @prev stays on this CPU's preempt_list instead, as a pinned task would,
  * and resumes when the kthread is done. If the kthread keeps the CPU for a
- * whole slice instead, pick_preempt_task() re-places @prev from there, so the
+ * whole slice instead, drain_preempt_list() re-places @prev from there, so the
  * wait is bounded by one slice. The stopper is excluded: when it preempts,
  * it is to move @prev (affinity changes, hotplug). So is the idle task, which
  * only replaces a runnable @prev to promote it (finish_task_promote()).
@@ -4106,9 +4158,9 @@ static __always_inline bool preempted_by_percpu_kthread(struct rq *rq, struct ta
  * pick_next_task() published this CPU idle before switching but skipped its
  * look at the grq, so take that look here, now that @prev is placed: a task
  * that queued before the idle level was visible has nobody else to kick it.
- * The same goes for this CPU's preempt_list: pick_preempt_task() put the
- * pinned and migration-disabled tasks it would not run ahead of @prev back on
- * it without a kick, and with @prev gone they are this CPU's to run. Left
+ * The same goes for this CPU's local waiters. Pinned and migration-disabled
+ * tasks stay on their priority FIFO without a kick. Once @prev has moved
+ * to a different CPU, they need another scheduling decision here. Left
  * there, they waited for the tick backstop in sched_tick() or, once the idle
  * CPU stopped its tick, for its next interrupt; ksoftirqd waiting there is
  * what "NOHZ tick-stop error: local softirq work is pending" reported.
@@ -4180,7 +4232,15 @@ static inline void finish_task(struct task_struct *prev, struct rq *rq)
 			WRITE_ONCE(prev->__sched_prio, -1);
 			WRITE_ONCE(prev->on_rq, TASK_ON_RQ_PREEMPT);
 			ASSERT_EXCLUSIVE_WRITER(prev->on_rq);
-			llist_add(&prev->pq_node, per_cpu_ptr(&preempt_list, cpu));
+			queue_preempt_locked(rq, prev, task_sched_prio(prev));
+			/* Involuntary FIFO preemption preserves the head position. */
+			if (unlikely(prev->policy == SCHED_FIFO && !rq->yielded &&
+				     prev->local_prio >= 0)) {
+				int idx = prev->local_prio;
+
+				local_move_first(rq, prev);
+				__clear_bit(idx, rq->local.won_tie);
+			}
 		} else {
 			struct rq *trq;
 			struct sched_run_queue *srq = rq_srq(rq);
@@ -4217,6 +4277,7 @@ static inline void finish_task(struct task_struct *prev, struct rq *rq)
 		}
 	}
 
+	rq->yielded = false;
 	sched_update_tick_dependency(rq);
 }
 
@@ -5416,7 +5477,11 @@ static __always_inline bool preempt_task_can_run_on(struct task_struct *p, const
 static __always_inline void requeue_preempt_task(struct task_struct *p, const int cpu)
 {
 	WRITE_ONCE(p->wake_cpu, cpu);
-	llist_add(&p->pq_node, per_cpu_ptr(&preempt_list, cpu));
+	/*
+	 * An invalid hotplug fallback stays in ingress until its affinity
+	 * is repaired. It must never enter an eligible FIFO.
+	 */
+	queue_preempt_locked(cpu_rq(cpu), p, task_sched_prio(p));
 }
 
 /*
@@ -5544,66 +5609,68 @@ static noinline void migrate_preempt_task(struct task_struct *p, const int cpu)
 	update_queued_task_tick_dependency(tick_cpu);
 }
 
+/* CPU deactivation invalidates the eligibility of every resident. */
+static noinline void local_flush(struct rq *rq)
+{
+	struct alt_local_queue *q = &rq->local;
+	struct llist_head *head = per_cpu_ptr(&preempt_list, cpu_of(rq));
+	int prio;
+
+	for_each_set_bit(prio, q->bitmap, SCHED_QUEUE_BITS) {
+		struct task_struct *p;
+
+		while ((p = q->head[prio])) {
+			local_dequeue(rq, p);
+			llist_add(&p->pq_node, head);
+		}
+	}
+}
+
 /*
- * Take this CPU's preempt_list apart: return the best task on it that may run
- * here and beats @pick_sched_prio, and move everything else on -- tasks that
- * cannot run here, tasks that lose to what runs here, and the candidates the
- * returned one beat (pinned ones go back on the list).
- *
- * The returned task is on no list and still TASK_ON_RQ_PREEMPT with ->wake_cpu
- * == @cpu, so whoever looks for it comes to this rq->lock, which the caller
- * holds until it has either committed to the task (preempt_task_run()) or
- * moved it on as well (migrate_preempt_task()).
+ * Ingress is detached once. Pinned waiters become residents, while the
+ * best movable handoff stays protected by this rq lock until we either
+ * commit to it or re-place it. New arrivals will kick their destination.
  */
-static __always_inline struct task_struct *pick_preempt_task(const int cpu, int pick_sched_prio)
+static struct task_struct *drain_preempt_list(struct rq *rq)
 {
 	struct llist_head *head = this_cpu_ptr(&preempt_list);
-	struct llist_node *plist;
-	struct task_struct *p, *n, *preempt = NULL;
+	struct task_struct *p, *n, *best = NULL;
+	int cpu = cpu_of(rq), best_prio = SCHED_QUEUE_BITS;
+	struct llist_node *nodes;
 
-	/*
-	 * Called on every __schedule(), and the list is nearly always empty:
-	 * look before the xchg. Remote wakers write this line, so the
-	 * unconditional RMW had to fetch it exclusive on every pass. An add
-	 * that lands just after the look is no different from one landing
-	 * just after the xchg -- it waits for this CPU's next pick, which its
-	 * adder triggers when it has to.
-	 */
 	if (llist_empty(head))
 		return NULL;
 
-	plist = llist_del_all(head);
-	if (NULL == plist)
-		return NULL;
+	nodes = llist_reverse_order(llist_del_all(head));
+	llist_for_each_entry_safe(p, n, nodes, pq_node) {
+		int prio = task_sched_prio(p);
 
-	plist = llist_reverse_order(plist);
-	llist_for_each_entry_safe(p, n, plist, pq_node) {
-		int sched_prio = task_sched_prio(p);
-
-		if (preempt_task_can_run_on(p, cpu) && sched_prio < pick_sched_prio) {
-			if (NULL != preempt)
-				migrate_preempt_task(preempt, cpu);
-			pick_sched_prio = sched_prio;
-			preempt = p;
+		p->pq_node.next = NULL;
+		if (!preempt_task_can_run_on(p, cpu)) {
+			migrate_preempt_task(p, cpu);
+		} else if (p->nr_cpus_allowed == 1 || is_migration_disabled(p)) {
+			local_enqueue(rq, p, prio);
+		} else if (prio < best_prio) {
+			if (best)
+				migrate_preempt_task(best, cpu);
+			best_prio = prio;
+			best = p;
 		} else {
 			migrate_preempt_task(p, cpu);
 		}
 	}
-
-	return preempt;
+	return best;
 }
 
-/* The task pick_preempt_task() returned is this CPU's next task. */
-static __always_inline void preempt_task_run(struct task_struct *p, const int cpu)
+static void preempt_task_run(struct rq *rq, struct task_struct *p)
 {
-	WARN_ON_ONCE(!task_on_rq_preempt(p));
-	WARN_ON_ONCE(READ_ONCE(p->__sched_prio) != -1);
-	WRITE_ONCE(p->__sched_prio, -1);
+	WARN_ON_ONCE(!task_on_rq_preempt(p) || p->__sched_prio != -1);
+	if (p->local_prio >= 0)
+		local_dequeue(rq, p);
 	WRITE_ONCE(p->on_rq, TASK_ON_RQ_QUEUED);
 	ASSERT_EXCLUSIVE_WRITER(p->on_rq);
-
-	if (task_cpu(p) != cpu)
-		set_task_cpu(p, cpu);
+	if (task_cpu(p) != cpu_of(rq))
+		set_task_cpu(p, cpu_of(rq));
 }
 
 static bool srq_has_remote_level(int cpu, int limit)
@@ -5753,22 +5820,73 @@ static struct task_struct *pick_grq(struct rq *rq, int first, int limit, bool ro
 	return NULL;
 }
 
-static inline struct task_struct *pick_next_task(int cpu, struct rq *rq, int expired)
+/*
+ * Alternate eligible sources at each rank. The local candidate stays
+ * owned here until we have actually removed a global winner.
+ */
+static struct task_struct *pick_range(struct rq *rq, struct task_struct *incoming,
+				      int first, int limit, bool rotate)
 {
-	struct task_struct *idle = rq->idle, *next, *preempt;
+	struct alt_local_queue *q = &rq->local;
+	struct task_struct *local = NULL, *global;
+	int prio = limit, bound;
+
+	if (q->nr) {
+		prio = q->best < first ? sched_next_bit(q->bitmap, limit, first) :
+					 min_t(int, q->best, limit);
+		if (prio < limit)
+			local = q->head[prio];
+	}
+	if (incoming) {
+		int rank = task_sched_prio(incoming);
+
+		if (rank >= first && rank < limit &&
+		    rank < prio) {
+			prio = rank;
+			local = incoming;
+		}
+	}
+
+	bound = prio;
+	if (local && test_bit(prio, q->won_tie))
+		bound++;
+	if (bound > first && srq_has_work(rq_srq(rq))) {
+		global = pick_grq(rq, first, bound, rotate || bound > prio);
+		if (global) {
+			if (local && task_sched_prio(global) == prio)
+				__clear_bit(prio, q->won_tie);
+			return global;
+		}
+	}
+	if (local) {
+		__set_bit(prio, q->won_tie);
+		preempt_task_run(rq, local);
+	}
+	return local;
+}
+
+static struct task_struct *pick_next_task(int cpu, struct rq *rq, int expired)
+{
+	struct alt_local_queue *q = &rq->local;
+	struct task_struct *idle = rq->idle, *next, *incoming;
 	bool blocked = rq->block, repicked = false;
-	int limit = blocked ? IDLE_TASK_SCHED_PRIO : task_sched_prio(rq->curr) + expired;
+	int rank = task_sched_prio(rq->curr);
+	int limit = blocked ? IDLE_TASK_SCHED_PRIO : rank + expired;
 
 repick:
-	preempt = pick_preempt_task(cpu, limit);
-	next = pick_grq(rq, 0, preempt ? task_sched_prio(preempt) : limit, false);
-	if (next)
-		goto picked_grq;
-	if (preempt) {
-		preempt_task_run(preempt, cpu);
-		next = preempt;
-		goto picked;
+	/* cpu_active clears before set_rq_offline() can acquire this lock. */
+	if (unlikely(q->nr && (!cpu_active(cpu) || cpu_dying(cpu))))
+		local_flush(rq);
+	incoming = drain_preempt_list(rq);
+	if (!incoming && !q->nr && !srq_has_work(rq_srq(rq))) {
+		next = NULL;
+	} else {
+		next = pick_range(rq, incoming, 0, limit, false);
 	}
+	if (incoming && next != incoming)
+		migrate_preempt_task(incoming, cpu);
+	if (next)
+		goto picked;
 
 	next = blocked ? idle : rq->curr;
 
@@ -5821,17 +5939,6 @@ repick:
 		/*printk(KERN_INFO "sched: choose_next_task(%d) idle %px\n", cpu, next);*/
 		return idle;
 	}
-	goto picked;
-
-picked_grq:
-	/*
-	 * This CPU took something strictly better out of the grq, so the
-	 * list's best does not run here now: move it on, as
-	 * pick_preempt_task() did the rest of the list. Each such move is paid
-	 * for by a task taken out of the grq, which is what bounds them.
-	 */
-	if (preempt)
-		migrate_preempt_task(preempt, cpu);
 picked:
 #ifdef CONFIG_SCHED_HRTICK
 	/*
@@ -6127,7 +6234,6 @@ static void __sched notrace __schedule(int sched_mode)
 	}
 
 	expired = check_curr(rq->curr, rq);
-	rq->yielded = false;
 	/*
 	 * After check_curr(): its update_curr() rewrites prev->last_ran, which
 	 * the policy may reuse as the sleep stamp of a blocked task.
@@ -6195,6 +6301,7 @@ picked:
 		 * level is published by pick_next_task()'s idle-entry
 		 * handshake, never here.
 		 */
+		rq->yielded = false;
 		if (next != rq->idle)
 			update_sched_cpu_prio(cpu, task_sched_prio(next));
 		__balance_callbacks(rq);
@@ -7412,6 +7519,11 @@ static inline void balance_hotplug_wait(void)
 static void set_rq_offline(struct rq *rq)
 {
 	if (rq->online) {
+		int cpu = cpu_of(rq);
+
+		local_flush(rq);
+		if (!is_preempt_list_empty(cpu))
+			resched_curr(rq);
 		update_rq_clock(rq);
 		rq->online = false;
 		sched_cpu_level_leave(cpu_of(rq), READ_ONCE(cpu_prio(cpu_of(rq))));
@@ -7423,6 +7535,8 @@ static void set_rq_online(struct rq *rq)
 	if (!rq->online) {
 		rq->online = true;
 		sched_cpu_level_join(cpu_of(rq), READ_ONCE(cpu_prio(cpu_of(rq))));
+		if (!is_preempt_list_empty(cpu_of(rq)))
+			resched_curr(rq);
 	}
 }
 
@@ -9029,13 +9143,27 @@ struct sched_change_ctx *sched_change_begin(struct task_struct *p, unsigned int 
 
 void sched_change_end(struct sched_change_ctx *ctx)
 {
-	if (ctx->running) {
-		struct rq *rq = task_rq(ctx->p);
-		const int cpu = cpu_of(rq);
+	struct task_struct *p = ctx->p;
+	struct rq *rq = task_rq(p);
+	int cpu = cpu_of(rq), prio = task_sched_prio(p);
 
-		update_sched_cpu_prio(cpu, task_sched_prio(ctx->p));
-		if (find_first_bit(rq_srq(rq)->bitmap, SCHED_QUEUE_BITS) <
-		    READ_ONCE(cpu_prio(cpu)))
+	/* A detached GRQ task will be re-placed by __task_modify_unlock(). */
+	if (ctx->running) {
+		update_sched_cpu_prio(cpu, prio);
+		if (!is_preempt_list_empty(cpu) || srq_has_below(cpu, prio))
 			resched_curr(rq);
+		sched_update_tick_dependency(rq);
+	} else if (task_on_rq_preempt(p)) {
+		if (p->local_prio >= 0 && p->local_prio != prio) {
+			local_dequeue(rq, p);
+			local_enqueue(rq, p, prio);
+		}
+		if (prio < task_sched_prio(rq->curr)) {
+			if (prio < READ_ONCE(cpu_prio(cpu)))
+				update_sched_cpu_prio(cpu, prio);
+			resched_curr(rq);
+		} else {
+			sched_update_tick_dependency(rq);
+		}
 	}
 }
