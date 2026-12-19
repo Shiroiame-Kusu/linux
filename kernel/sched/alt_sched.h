@@ -302,6 +302,8 @@ struct rq {
 
 	/* Scratch cpumask to be temporarily used under rq_lock */
 	cpumask_var_t		scratch_mask;
+	/* Remote I/O completions update the blocking CPU's count. */
+	atomic_t		nr_iowait;
 };
 
 extern unsigned int sysctl_sched_base_slice;
@@ -535,12 +537,9 @@ struct sched_run_queue {
 	 * bucket-emptiness transitions. It is also the grq's "anything
 	 * queued?" signal, srq_has_queued(). The exact length lives in
 	 * per-CPU counters (grq_nr_queued), so no enqueue or dequeue RMWs a
-	 * line shared by every CPU to keep it. The (rarer, IO-sleep path)
-	 * iowait counter gets a line of its own; the loadavg's
-	 * uninterruptible count is per-CPU as well, see nr_uninterruptible().
+	 * line shared by every CPU to keep it.
 	 */
 	DECLARE_BITMAP(bitmap, SCHED_QUEUE_BITS) ____cacheline_aligned;
-	atomic_t		nr_iowait ____cacheline_aligned;
 };
 
 extern struct sched_run_queue grq;

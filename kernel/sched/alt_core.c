@@ -268,7 +268,6 @@ static inline void sched_run_queue_init(struct sched_run_queue *q)
 		INIT_LIST_HEAD(&q->bucket[i].fifo);
 	}
 	bitmap_zero(q->bitmap, SCHED_QUEUE_BITS);
-	atomic_set(&q->nr_iowait, 0);
 }
 
 /* need a wrapper since we may need to trace from modules */
@@ -1697,7 +1696,7 @@ static void block_task(struct rq *rq, struct task_struct *p)
 		this_cpu_inc(grq_nr_uninterruptible);
 
 	if (p->in_iowait) {
-		atomic_inc(&rq_srq(rq)->nr_iowait);
+		atomic_inc(&rq->nr_iowait);
 		delayacct_blkio_start();
 	}
 
@@ -2880,7 +2879,8 @@ static inline void ttwu_do_activate(struct task_struct *p, int wake_flags)
 
 	if (p->in_iowait) {
 		delayacct_blkio_end(p);
-		atomic_dec(&srq->nr_iowait);
+		/* task_cpu(p) is still the blocking CPU until placement below. */
+		atomic_dec(&task_rq(p)->nr_iowait);
 	}
 
 	trace_sched_wakeup(p);
@@ -4686,7 +4686,7 @@ unsigned long long nr_context_switches(void)
 
 unsigned int nr_iowait_cpu(int cpu)
 {
-	return (0 == cpu) ? atomic_read(&cpu_srq(0)->nr_iowait) : 0;
+	return atomic_read(&cpu_rq(cpu)->nr_iowait);
 }
 
 /*
@@ -4721,7 +4721,12 @@ unsigned int nr_iowait_cpu(int cpu)
 
 unsigned int nr_iowait(void)
 {
-	return nr_iowait_cpu(0);
+	unsigned int cpu, sum = 0;
+
+	for_each_possible_cpu(cpu)
+		sum += nr_iowait_cpu(cpu);
+
+	return sum;
 }
 
 /*
@@ -7835,6 +7840,7 @@ void __init sched_init(void)
 #endif
 
 		raw_spin_lock_init(&rq->lock);
+		atomic_set(&rq->nr_iowait, 0);
 		rq->calc_load_active = 0;
 		rq->calc_load_update = jiffies + LOAD_FREQ;
 		rq->online = false;
