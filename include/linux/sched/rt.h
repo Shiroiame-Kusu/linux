@@ -6,6 +6,12 @@
 
 struct task_struct;
 
+#if defined(CONFIG_SCHED_ALT) && defined(CONFIG_NO_HZ_FULL) && defined(CONFIG_POSIX_TIMERS)
+void sched_rt_watchdog_update(struct task_struct *tsk);
+#else
+static inline void sched_rt_watchdog_update(struct task_struct *tsk) { }
+#endif
+
 static inline bool rt_prio(int prio)
 {
 	return unlikely(prio < MAX_RT_PRIO && prio >= MAX_DL_PRIO);

@@ -917,6 +917,11 @@ struct task_struct {
 #endif /* CONFIG_SCHED_PDS */
 	/* sched_clock time spent running */
 	u64				sched_time;
+#ifdef CONFIG_POSIX_TIMERS
+	/* RLIMIT_RTTIME, in ticks since the last blocking wait. */
+	unsigned long			rt_timeout;
+	unsigned long			rt_watchdog_stamp;
+#endif
 #else /* !CONFIG_SCHED_ALT */
 	struct sched_entity		se;
 	struct sched_rt_entity		rt;
@@ -1749,8 +1754,9 @@ static inline bool sched_proxy_exec(void)
 
 #ifdef CONFIG_SCHED_ALT
 #define tsk_seruntime(t)		((t)->sched_time)
-/* replace the uncertian rt_timeout with 0UL */
-#define tsk_rttimeout(t)		(0UL)
+#ifdef CONFIG_POSIX_TIMERS
+#define tsk_rttimeout(t)		((t)->rt_timeout)
+#endif
 #else /* !CONFIG_SCHED_ALT: */
 #define tsk_seruntime(t)	((t)->se.sum_exec_runtime)
 #define tsk_rttimeout(t)	((t)->rt.timeout)

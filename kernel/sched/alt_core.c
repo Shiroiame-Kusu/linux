@@ -22,6 +22,7 @@
 #include <linux/sched/loadavg.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/nohz.h>
+#include <linux/sched/rt.h>
 #include <linux/sched/wake_q.h>
 
 #include <linux/blkdev.h>
@@ -34,6 +35,7 @@
 #include <linux/kcov.h>
 #include <linux/kprobes.h>
 #include <linux/nmi.h>
+#include <linux/posix-timers.h>
 #include <linux/refcount_api.h>
 #include <linux/rseq.h>
 #include <linux/scs.h>
@@ -758,6 +760,17 @@ static inline void sched_update_tick_dependency(struct rq *rq)
 	if (!tick_nohz_full_cpu(cpu))
 		return;
 
+#ifdef CONFIG_POSIX_TIMERS
+	/* Remote queue notifications can arrive without rq->lock. */
+	guard(rcu)();
+	struct task_struct *curr = rcu_dereference(rq->curr);
+
+	if (curr && rt_task(curr) && task_rlimit(curr, RLIMIT_RTTIME) != RLIM_INFINITY) {
+		tick_nohz_dep_set_cpu(cpu, TICK_DEP_BIT_SCHED);
+		return;
+	}
+#endif
+
 	if ((IDLE_TASK_SCHED_PRIO != READ_ONCE(cpu_prio(cpu))) &&
 	    !srq_has_queued(cpu) && is_preempt_list_empty(cpu))
 		tick_nohz_dep_clear_cpu(cpu, TICK_DEP_BIT_SCHED);
@@ -767,6 +780,30 @@ static inline void sched_update_tick_dependency(struct rq *rq)
 #else /* !CONFIG_NO_HZ_FULL: */
 static inline void sched_update_tick_dependency(struct rq *rq) { }
 #endif /* !CONFIG_NO_HZ_FULL */
+
+#if defined(CONFIG_NO_HZ_FULL) && defined(CONFIG_POSIX_TIMERS)
+/* prlimit() can change the shared limit while an RT thread runs tickless. */
+void sched_rt_watchdog_update(struct task_struct *tsk)
+{
+	struct task_struct *p;
+
+	if (!tick_nohz_full_enabled())
+		return;
+
+	guard(rcu)();
+	for_each_thread(tsk, p) {
+		struct rq *rq = task_rq(p);
+
+		if (!tick_nohz_full_cpu(cpu_of(rq)))
+			continue;
+
+		/* Switch-in and priority changes refresh the dependency too. */
+		guard(raw_spinlock_irqsave)(&rq->lock);
+		if (rq->curr == p && rt_task(p))
+			sched_update_tick_dependency(rq);
+	}
+}
+#endif
 
 bool sched_task_on_rq(struct task_struct *p)
 {
@@ -1655,6 +1692,12 @@ static __always_inline void notify_queued_task(struct task_struct *p)
 static void block_task(struct rq *rq, struct task_struct *p)
 {
 	sched_task_deactivate(p, rq);
+
+#ifdef CONFIG_POSIX_TIMERS
+	/* Preemption, migration and sched_yield() must preserve the budget. */
+	if (unlikely(p->rt_timeout))
+		p->rt_timeout = 0;
+#endif
 
 	if (p->sched_contributes_to_load)
 		this_cpu_inc(grq_nr_uninterruptible);
@@ -3648,6 +3691,10 @@ static inline void __sched_fork(u64 clone_flags, struct task_struct *p)
 	p->utime			= 0;
 	p->stime			= 0;
 	p->sched_time			= 0;
+#ifdef CONFIG_POSIX_TIMERS
+	p->rt_timeout			= 0;
+	p->rt_watchdog_stamp		= 0;
+#endif
 	p->pq_node.next			= NULL;
 	INIT_LIST_HEAD(&p->pq_fifo);
 	p->__sched_prio			= -1;
@@ -4758,6 +4805,31 @@ unsigned long long task_sched_runtime(struct task_struct *p)
 	return ns;
 }
 
+/* Same jiffy-based watchdog as task_tick_rt(), including PI-boosted tasks. */
+static inline void alt_rt_watchdog(struct task_struct *p)
+{
+#ifdef CONFIG_POSIX_TIMERS
+	unsigned long soft, hard, now;
+
+	if (!rt_task(p))
+		return;
+
+	soft = task_rlimit(p, RLIMIT_RTTIME);
+	if (soft == RLIM_INFINITY)
+		return;
+
+	now = jiffies;
+	if (p->rt_watchdog_stamp != now) {
+		p->rt_timeout++;
+		p->rt_watchdog_stamp = now;
+	}
+
+	hard = task_rlimit_max(p, RLIMIT_RTTIME);
+	if (p->rt_timeout > DIV_ROUND_UP(min(soft, hard), USEC_PER_SEC / HZ))
+		posix_cputimers_rt_watchdog(&p->posix_cputimers, p->sched_time);
+#endif
+}
+
 /* This manages tasks that have run out of timeslice during a scheduler_tick */
 static inline void scheduler_task_tick(struct rq *rq)
 {
@@ -4767,6 +4839,7 @@ static inline void scheduler_task_tick(struct rq *rq)
 		return;
 
 	update_curr(rq, p);
+	alt_rt_watchdog(p);
 	cpufreq_update_util(rq, 0);
 
 	/*

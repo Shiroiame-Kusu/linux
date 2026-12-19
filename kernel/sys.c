@@ -55,6 +55,7 @@
 #include <linux/rseq.h>
 
 #include <linux/sched.h>
+#include <linux/sched/rt.h>
 #include <linux/sched/autogroup.h>
 #include <linux/sched/loadavg.h>
 #include <linux/sched/stat.h>
@@ -1539,6 +1540,9 @@ static int do_prlimit(struct task_struct *tsk, unsigned int resource,
 			*rlim = *new_rlim;
 	}
 	task_unlock(tsk->group_leader);
+
+	if (!retval && new_rlim && resource == RLIMIT_RTTIME)
+		sched_rt_watchdog_update(tsk);
 
 	/*
 	 * RLIMIT_CPU handling. Arm the posix CPU timer if the limit is not
