@@ -2505,9 +2505,6 @@ static inline void sched_cache_exit_mm(struct task_struct *p) { }
 #ifndef COMPILE_OFFSETS
 
 extern void ___migrate_enable(void);
-#ifdef CONFIG_SCHED_ALT
-extern void sched_migrate_enable_finish(struct task_struct *p);
-#endif
 
 struct rq;
 DECLARE_PER_CPU_SHARED_ALIGNED(struct rq, runqueues);
@@ -2526,25 +2523,6 @@ DECLARE_PER_CPU_SHARED_ALIGNED(struct rq, runqueues);
 #define this_rq_raw() PERCPU_PTR(&runqueues)
 #endif
 #define this_rq_pinned() (*(unsigned int *)((void *)this_rq_raw() + RQ_nr_pinned))
-
-static inline void
-__do_set_cpus_ptr(struct task_struct *p, const struct cpumask *new_mask)
-{
-	/*
-	 * This here violates the locking rules for affinity, since we're only
-	 * supposed to change these variables while holding both rq->lock and
-	 * p->pi_lock.
-	 *
-	 * HOWEVER, it magically works, because ttwu() is the only code that
-	 * accesses these variables under p->pi_lock and only does so after
-	 * smp_cond_load_acquire(&p->on_cpu, !VAL), and we're in __schedule()
-	 * before finish_task().
-	 *
-	 * XXX do further audits, this smells like something putrid.
-	 */
-	WARN_ON_ONCE(!p->on_cpu);
-	p->cpus_ptr = new_mask;
-}
 
 static inline void __migrate_enable(void)
 {
@@ -2569,6 +2547,10 @@ static inline void __migrate_enable(void)
 	 * __set_cpus_allowed_ptr(SCA_MIGRATE_ENABLE) doesn't schedule().
 	 */
 	guard(preempt)();
+#ifdef CONFIG_SCHED_ALT
+	/* Restore affinity and finish pending moves in one critical section. */
+	___migrate_enable();
+#else
 	if (unlikely(p->cpus_ptr != &p->cpus_mask))
 		___migrate_enable();
 	/*
@@ -2578,8 +2560,6 @@ static inline void __migrate_enable(void)
 	 */
 	barrier();
 	p->migration_disabled = 0;
-#ifdef CONFIG_SCHED_ALT
-	sched_migrate_enable_finish(p);
 #endif
 	this_rq_pinned()--;
 }
@@ -2603,11 +2583,8 @@ static inline void __migrate_disable(void)
 	this_rq_pinned()++;
 	p->migration_disabled = 1;
 #ifdef CONFIG_SCHED_ALT
-	/*
-	 * Violates locking rules! see comment in __do_set_cpus_ptr().
-	 */
-	if (p->cpus_ptr == &p->cpus_mask)
-		__do_set_cpus_ptr(p, cpumask_of(smp_processor_id()));
+	/* Affinity setters update cpus_mask while the task stays pinned. */
+	WRITE_ONCE(p->cpus_ptr, cpumask_of(smp_processor_id()));
 #endif
 }
 #else /* !COMPILE_OFFSETS */

@@ -1805,19 +1805,6 @@ static __always_inline void srq_pick_migrated(struct task_struct *p)
 	rseq_sched_set_ids_changed(p);
 }
 
-void ___migrate_enable(void)
-{
-	struct task_struct *p = current;
-	struct affinity_context ac = {
-		.new_mask  = &p->cpus_mask,
-		.flags     = SCA_MIGRATE_ENABLE,
-	};
-
-	if (__set_cpus_allowed_ptr(p, &ac))
-		__do_set_cpus_ptr(p, &p->cpus_mask);
-}
-EXPORT_SYMBOL_GPL(___migrate_enable);
-
 void migrate_disable(void)
 {
 	__migrate_disable();
@@ -1881,11 +1868,6 @@ static inline void mm_update_cpus_allowed(struct mm_struct *mm, const cpumask_t 
 static inline void
 set_cpus_allowed_common(struct task_struct *p, struct affinity_context *ctx)
 {
-	if (ctx->flags & SCA_MIGRATE_ENABLE) {
-		p->cpus_ptr = ctx->new_mask;
-		return;
-	}
-
 	cpumask_copy(&p->cpus_mask, ctx->new_mask);
 	p->nr_cpus_allowed = cpumask_weight(ctx->new_mask);
 	mm_update_cpus_allowed(p->mm, ctx->new_mask);
@@ -2451,55 +2433,60 @@ static int migration_cpu_stop(void *data)
 	return 0;
 }
 
-void sched_migrate_enable_finish(struct task_struct *p)
+/*
+ * Outermost enable, with preemption disabled. The task is current, so its
+ * rq is stable. An affinity setter can change cpus_mask and install a
+ * pending request while cpus_ptr points to the pinned CPU. Restore the
+ * pointer, clear migration_disabled and inspect that request together,
+ * under the same locks as the setter. No affinity validation or mask scan
+ * is needed here: the setter already validated the new mask.
+ */
+void ___migrate_enable(void)
 {
+	struct task_struct *p = current;
+	struct rq *rq = this_rq();
+	int cpu = cpu_of(rq);
 	struct set_affinity_pending *pending;
-	bool complete = false;
-	int stop_cpu = nr_cpu_ids;
-	struct rq_flags rf;
-	struct rq *rq;
+	bool allowed, complete = false, stop = false;
+	unsigned long flags;
 
-	raw_spin_lock_irqsave(&p->pi_lock, rf.flags);
-	rq = __task_modify_lock(p, &rf);
+	raw_spin_lock_irqsave(&p->pi_lock, flags);
+	raw_spin_lock(&rq->lock);
 
+	WRITE_ONCE(p->cpus_ptr, &p->cpus_mask);
+	barrier();
+	WRITE_ONCE(p->migration_disabled, 0);
+
+	allowed = cpumask_test_cpu(cpu, &p->cpus_mask);
 	pending = p->migration_pending;
 	if (pending && !pending->stop_pending) {
-		if (cpumask_test_cpu(task_cpu(p), &p->cpus_mask)) {
+		if (allowed) {
 			p->migration_pending = NULL;
 			complete = true;
 		} else {
 			pending->stop_pending = true;
-			stop_cpu = cpu_of(rq);
+			stop = true;
 		}
 	}
 
-	if (complete || stop_cpu < nr_cpu_ids ||
-	    (pending && pending->stop_pending) || cpu_dying(cpu_of(rq))) {
-		if (!cpumask_test_cpu(task_cpu(p), &p->cpus_mask)) {
-			if (task_on_rq_preempt(p) || task_on_cpu(p))
-				resched_curr(rq);
-		} else if (cpu_dying(cpu_of(rq)) && task_on_cpu(p)) {
-			resched_curr(rq);
-		}
-	}
+	if (unlikely(!allowed || cpu_dying(cpu)))
+		resched_curr(rq);
 
-	__task_modify_unlock(p, &rf);
-	raw_spin_unlock_irqrestore(&p->pi_lock, rf.flags);
+	raw_spin_unlock(&rq->lock);
+	raw_spin_unlock_irqrestore(&p->pi_lock, flags);
 
-	/*
-	 * stop_cpu is this CPU, and __migrate_enable() calls us with preemption
-	 * disabled, so its stopper stays enabled until the work is queued.
-	 */
-	if (stop_cpu < nr_cpu_ids)
-		stop_one_cpu_nowait(stop_cpu, migration_cpu_stop,
+	/* Preemption stays disabled until this CPU's stopper has the work. */
+	if (stop)
+		stop_one_cpu_nowait(cpu, migration_cpu_stop,
 				    &pending->arg, &pending->stop_work);
 
 	if (complete)
 		complete_all(&pending->done);
 }
+EXPORT_SYMBOL_GPL(___migrate_enable);
 
 static int affine_move_task(struct rq *rq, struct task_struct *p,
-			    struct rq_flags *rf, unsigned int flags)
+			    struct rq_flags *rf)
 {
 	struct set_affinity_pending my_pending = { }, *pending = NULL;
 	bool stop_pending, complete = false;
@@ -2522,21 +2509,12 @@ static int affine_move_task(struct rq *rq, struct task_struct *p,
 		return 0;
 	}
 
-	if (is_migration_disabled(p)) {
-		if (flags & SCA_MIGRATE_ENABLE) {
-			WARN_ON_ONCE(p != current);
-			if (task_on_rq_preempt(p))
-				preempt_cpu = READ_ONCE(p->wake_cpu);
-			else if (task_on_cpu(p))
-				resched_curr(rq);
-
-			__task_modify_unlock(p, rf);
-			raw_spin_unlock_irqrestore(&p->pi_lock, rf->flags);
-			if (preempt_cpu < nr_cpu_ids)
-				kick_preempt_cpu(preempt_cpu);
-			return 0;
-		}
-
+	/*
+	 * A running task can enter migrate_disable() after this check but
+	 * before the stopper runs. Give it the same pending request so the
+	 * callback can defer completion until the outermost migrate_enable().
+	 */
+	if (task_on_cpu(p) || is_migration_disabled(p)) {
 		if (!p->migration_pending) {
 			refcount_set(&my_pending.refs, 1);
 			init_completion(&my_pending.done);
@@ -2561,13 +2539,13 @@ static int affine_move_task(struct rq *rq, struct task_struct *p,
 		if (!stop_pending)
 			pending->stop_pending = true;
 
-		/* Keep task_cpu(p)'s stopper enabled until the work is queued. */
+		/* Keep the original CPU's stopper enabled until the work is queued. */
 		preempt_disable();
 		__task_modify_unlock(p, rf);
 		raw_spin_unlock_irqrestore(&p->pi_lock, rf->flags);
 
 		if (!stop_pending)
-			stop_one_cpu_nowait(task_cpu(p), migration_cpu_stop,
+			stop_one_cpu_nowait(cpu_of(rq), migration_cpu_stop,
 					    &pending->arg, &pending->stop_work);
 		preempt_enable();
 
@@ -2582,13 +2560,6 @@ static int affine_move_task(struct rq *rq, struct task_struct *p,
 		return 0;
 	}
 
-	if (task_on_cpu(p)) {
-		/* Need help from cpu stop thread: drop lock and wait. */
-		__task_modify_unlock(p, rf);
-		raw_spin_unlock_irqrestore(&p->pi_lock, rf->flags);
-		stop_one_cpu(cpu_of(rq), dummy_cpu_stop, p);
-		return 0;
-	}
 	if (task_on_rq_preempt(p))
 		preempt_cpu = READ_ONCE(p->wake_cpu);
 	/* Nothing we should do for task_on_rq_queued(p) */
@@ -2613,11 +2584,6 @@ static int __set_cpus_allowed_ptr_locked(struct task_struct *p,
 	 * Kernel threads are allowed on online && !active CPUs,
 	 * however, during cpu-hot-unplug, even these might get pushed
 	 * away if not KTHREAD_IS_PER_CPU.
-	 *
-	 * Specifically, migration_disabled() tasks must not fail the
-	 * cpumask_any_and_distribute() pick below, esp. so on
-	 * SCA_MIGRATE_ENABLE, otherwise we'll not call
-	 * set_cpus_allowed_common() and actually reset p->cpus_ptr.
 	 */
 	if (unlikely(cpumask_empty(ctx->new_mask))) {
 		ret = -EINVAL;
@@ -2656,26 +2622,28 @@ static int __set_cpus_allowed_ptr_locked(struct task_struct *p,
 	goto out;
 
 valid_mask:
-	if (!(ctx->flags & SCA_MIGRATE_ENABLE)) {
-		if (cpumask_equal(&p->cpus_mask, ctx->new_mask)) {
-			if (ctx->flags & SCA_USER)
-				swap(p->user_cpus_ptr, ctx->user_mask);
-			if (!p->migration_pending)
-				goto out;
-			return affine_move_task(rq, p, rf, ctx->flags);
-		}
+	/*
+	 * A concurrent setter may already have installed this mask and be
+	 * waiting for our outermost migrate_enable(). Do not join that wait
+	 * from inside the same migration-disabled region.
+	 */
+	if (WARN_ON_ONCE(p == current && is_migration_disabled(p) &&
+			 !cpumask_test_cpu(task_cpu(p), ctx->new_mask))) {
+		ret = -EBUSY;
+		goto out;
+	}
 
-		if (WARN_ON_ONCE(p == current &&
-				 is_migration_disabled(p) &&
-				 !cpumask_test_cpu(task_cpu(p), ctx->new_mask))) {
-			ret = -EBUSY;
+	if (cpumask_equal(&p->cpus_mask, ctx->new_mask)) {
+		if (ctx->flags & SCA_USER)
+			swap(p->user_cpus_ptr, ctx->user_mask);
+		if (!p->migration_pending)
 			goto out;
-		}
+		return affine_move_task(rq, p, rf);
 	}
 
 	do_set_cpus_allowed(p, ctx);
 
-	return affine_move_task(rq, p, rf, ctx->flags);
+	return affine_move_task(rq, p, rf);
 
 out:
 	__task_modify_unlock(p, rf);
@@ -2700,7 +2668,7 @@ int __set_cpus_allowed_ptr(struct task_struct *p,
 
 	raw_spin_lock_irqsave(&p->pi_lock, rf.flags);
 	rq = __task_modify_lock(p, &rf);
-	if (p->user_cpus_ptr && !(ctx->flags & (SCA_USER | SCA_MIGRATE_ENABLE)) &&
+	if (p->user_cpus_ptr && !(ctx->flags & SCA_USER) &&
 	    cpumask_and(rq->scratch_mask, ctx->new_mask, p->user_cpus_ptr))
 		ctx->new_mask = rq->scratch_mask;
 
