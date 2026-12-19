@@ -3515,24 +3515,68 @@ void partition_sched_domains(int ndoms_new, cpumask_var_t doms_new[],
 {}
 
 #ifdef CONFIG_NUMA
+DECLARE_PER_CPU_ALIGNED(cpumask_t *, cpu_affinity_end_mask);
+
 int sched_numa_find_closest(const struct cpumask *cpus, int cpu)
 {
-	struct cpumask *mask;
+	const struct cpumask *mask, *end = per_cpu(cpu_affinity_end_mask, cpu);
 
-	if (cpumask_test_cpu(cpu, cpus))
+	if (cpu_online(cpu) && cpumask_test_cpu(cpu, cpus))
 		return cpu;
 
-	mask = per_cpu(cpu_affinity_masks, cpu);
-	while ((cpu = cpumask_any_and(cpus, mask)) >= nr_cpu_ids)
-		mask++;
+	/* Prefer a nearby sibling or cache domain within the local node. */
+	for (mask = per_cpu(cpu_affinity_masks, cpu); end && mask < end; mask++) {
+		int i = cpumask_first_and_and(cpus, mask, cpu_online_mask);
 
-	return cpu;
+		if (i < nr_cpu_ids && cpu_to_node(i) == cpu_to_node(cpu))
+			return i;
+	}
+	return sched_numa_find_nth_cpu(cpus, 0, cpu_to_node(cpu));
 }
 
 int sched_numa_find_nth_cpu(const struct cpumask *cpus, int cpu, int node)
 {
-	return cpumask_nth(cpu, cpus);
+	int i, prev = -1;
+
+	if (cpu < 0 || cpu >= nr_cpu_ids)
+		return nr_cpu_ids;
+	if (node < 0 || node >= nr_node_ids)
+		return cpumask_nth_and(cpu, cpus, cpu_online_mask);
+
+	/* The usual request is for any CPU on the caller's node. */
+	if (!cpu && node_state(node, N_CPU)) {
+		i = cpumask_first_and_and(cpus, cpu_online_mask, cpumask_of_node(node));
+		if (i < nr_cpu_ids)
+			return i;
+	}
+
+	/*
+	 * ALT has no sched-domain hop masks. Walk one distinct distance at a
+	 * time in ascending CPU order, retaining only the nearest tier left.
+	 * An empty mask, including during hotplug, ends the search.
+	 */
+	for (;;) {
+		int best = INT_MAX, count = 0, found = nr_cpu_ids;
+
+		for_each_cpu_and(i, cpus, cpu_online_mask) {
+			int distance = node_distance(node, cpu_to_node(i));
+
+			if (distance <= prev || distance > best)
+				continue;
+			if (distance < best) {
+				best = distance;
+				count = 0;
+			}
+			if (count++ == cpu)
+				found = i;
+		}
+		if (!count || cpu < count)
+			return found;
+		cpu -= count;
+		prev = best;
+	}
 }
+EXPORT_SYMBOL_GPL(sched_numa_find_nth_cpu);
 
 const struct cpumask *sched_numa_hop_mask(unsigned int node, unsigned int hops)
 {

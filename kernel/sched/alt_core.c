@@ -1103,7 +1103,7 @@ int get_nohz_timer_target(void)
 
 	for (mask = per_cpu(cpu_affinity_masks, cpu); mask < end_mask; mask++)
 		for_each_cpu_and(i, mask, hk_mask)
-			if (!idle_cpu(i))
+			if (cpu_online(i) && !idle_cpu(i))
 				return i;
 
 	if (default_cpu == -1)
@@ -7625,6 +7625,8 @@ int sched_cpu_activate(unsigned int cpu)
 	 * 2) At runtime, if cpuset_cpu_active() fails to rebuild the
 	 *    domains.
 	 */
+	if (sched_smp_initialized)
+		sched_refresh_cpu_topology(cpu);
 	sched_set_rq_online(rq, cpu);
 
 	/*

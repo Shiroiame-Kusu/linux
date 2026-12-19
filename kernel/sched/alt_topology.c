@@ -60,10 +60,11 @@ enum cpu_topo_type {
 #define SCHED_PCORE_IDLE_LEVEL	(CPU_TOPOLOGY_PCORE - 1)
 
 static DEFINE_PER_CPU_READ_MOSTLY(enum cpu_topo_type, sched_cpu_topo);
+static bool sched_auto_topology __ro_after_init;
 
 static __always_inline void sched_set_idle_mask(const unsigned int cpu)
 {
-	int topo = per_cpu(sched_cpu_topo, cpu);
+	int topo = READ_ONCE(per_cpu(sched_cpu_topo, cpu));
 
 	switch (topo) {
 	case CPU_TOPOLOGY_DEFAULT:
@@ -116,7 +117,7 @@ static __always_inline void sched_set_idle_mask(const unsigned int cpu)
 
 static __always_inline void sched_clear_idle_mask(const unsigned int cpu)
 {
-	int topo = per_cpu(sched_cpu_topo, cpu);
+	int topo = READ_ONCE(per_cpu(sched_cpu_topo, cpu));
 
 	switch (topo) {
 	case CPU_TOPOLOGY_DEFAULT:
@@ -204,7 +205,7 @@ static __always_inline void sched_clear_idle_mask(const unsigned int cpu)
 static __always_inline int sched_cpu_promote_level(const int cpu, struct task_struct *p,
 						   const u64 ran)
 {
-	const int topo = per_cpu(sched_cpu_topo, cpu);
+	const int topo = READ_ONCE(per_cpu(sched_cpu_topo, cpu));
 	int level = (topo & CPU_TOPOLOGY_MASK) - 1;
 	unsigned long better;
 
@@ -252,7 +253,8 @@ bool cpus_share_cache(int this_cpu, int that_cpu)
 	if (this_cpu == that_cpu)
 		return true;
 
-	return per_cpu(sd_llc_id, this_cpu) == per_cpu(sd_llc_id, that_cpu);
+	return READ_ONCE(per_cpu(sd_llc_id, this_cpu)) ==
+	       READ_ONCE(per_cpu(sd_llc_id, that_cpu));
 }
 
 
@@ -271,14 +273,79 @@ static inline void sched_init_topology_early(void)
 		cpumask_t *tmp = per_cpu(cpu_affinity_masks, cpu);
 
 		cpumask_copy(tmp, cpu_possible_mask);
+		cpumask_clear_cpu(cpu, tmp);
 		per_cpu(cpu_affinity_end_mask, cpu) = ++tmp;
+	}
+}
+
+/* Explicit boot masks take precedence over hardware classification. */
+static enum cpu_topo_type sched_hw_cpu_type(int cpu)
+{
+#ifdef CONFIG_X86
+	if (sched_auto_topology) {
+		switch (cpu_data(cpu).topo.cpu_type) {
+		case TOPO_CPU_TYPE_PERFORMANCE:
+			return CPU_TOPOLOGY_PCORE;
+		case TOPO_CPU_TYPE_EFFICIENCY:
+		case TOPO_CPU_TYPE_LOW_POWER:
+			return CPU_TOPOLOGY_ECORE;
+		default:
+			break;
+		}
+	}
+#endif
+	return CPU_TOPOLOGY_DEFAULT;
+}
+
+/*
+ * A CPU first brought up after sched_init_smp() still has its all-possible
+ * ring. Refresh its class before publishing its rq and the LLC identifier
+ * shared with its siblings. The rings themselves stay immutable at runtime.
+ */
+static void sched_refresh_cpu_topology(int cpu)
+{
+	enum cpu_topo_type topo = sched_hw_cpu_type(cpu);
+	const struct cpumask *llc = cpu_coregroup_mask(cpu);
+	int first = cpumask_first(llc);
+
+	if (topo == CPU_TOPOLOGY_DEFAULT) {
+		if (cpumask_test_cpu(cpu, sched_ucore_mask))
+			topo = CPU_TOPOLOGY_UCORE;
+		else if (cpumask_test_cpu(cpu, sched_pcore_mask))
+			topo = CPU_TOPOLOGY_PCORE;
+		else if (cpumask_test_cpu(cpu, sched_ecore_mask))
+			topo = CPU_TOPOLOGY_ECORE;
+	}
+#ifdef CONFIG_SCHED_SMT
+	if (cpumask_weight(cpu_smt_mask(cpu)) > 1) {
+		if (topo == CPU_TOPOLOGY_DEFAULT)
+			topo = CPU_TOPOLOGY_PCORE;
+		topo += CPU_TOPOLOGY_NONE;
+	}
+#endif
+	WRITE_ONCE(per_cpu(sched_cpu_topo, cpu), topo);
+	WRITE_ONCE(per_cpu(sd_llc_id, cpu), first);
+	if (sched_smp_initialized) {
+		int i;
+
+		for_each_cpu(i, llc)
+			WRITE_ONCE(per_cpu(sd_llc_id, i), first);
 	}
 }
 
 /* init schedule cpu topology masks: ucore/pcore/ecore and smt mask */
 static inline void sched_init_cpu_topology(void)
 {
+	int cpu;
+#ifdef CONFIG_SCHED_SMT
 	bool cpu_topo_smt_present = false;
+#endif
+
+	sched_auto_topology = cpumask_empty(sched_pcore_mask) && cpumask_empty(sched_ucore_mask);
+	if (sched_auto_topology)
+		for_each_online_cpu(cpu)
+			if (sched_hw_cpu_type(cpu) == CPU_TOPOLOGY_PCORE)
+				cpumask_set_cpu(cpu, sched_pcore_mask);
 
 #ifdef CONFIG_SCHED_SMT
 	if (!cpumask_empty(&sched_smt_mask)) {
@@ -293,7 +360,7 @@ static inline void sched_init_cpu_topology(void)
 
 	cpumask_andnot(sched_pcore_mask, sched_pcore_mask, sched_ucore_mask);
 
-	cpumask_andnot(sched_ecore_mask, cpu_online_mask, sched_pcore_mask);
+	cpumask_andnot(sched_ecore_mask, cpu_possible_mask, sched_pcore_mask);
 	cpumask_andnot(sched_ecore_mask, sched_ecore_mask, sched_ucore_mask);
 
 	printk(KERN_INFO "sched: topo  ucore: 0x%08lx, pcore: 0x%08lx, ecore: 0x%08lx\n",
@@ -323,7 +390,8 @@ static inline void sched_init_cpu_topology(void)
 #define TOPOLOGY_CPUMASK(name, mask, last)					\
 	if (cpumask_and(topo, topo, mask)) {					\
 		printk(KERN_INFO "sched: cpu#%02d affinity: 0x%08lx - "#name,	\
-		       cpu, (topo++)->bits[0]);					\
+		       cpu, topo->bits[0]);						\
+		topo++;								\
 	}									\
 	if (!last)								\
 		bitmap_complement(cpumask_bits(topo), cpumask_bits(mask),	\
@@ -337,23 +405,11 @@ static inline void sched_init_topology(void)
 
 	/* CPU topology setup */
 	for_each_online_cpu(cpu) {
-		cpumask_t *topo;
-		int cpu_topo = 0;
-#ifdef CONFIG_SCHED_SMT
-		if (cpumask_weight(cpu_smt_mask(cpu)) > 1)
-			cpu_topo += CPU_TOPOLOGY_NONE;
-#endif
-		if (cpumask_test_cpu(cpu, sched_ucore_mask))
-			cpu_topo += CPU_TOPOLOGY_UCORE;
-		else if (cpumask_test_cpu(cpu, sched_pcore_mask))
-			cpu_topo += CPU_TOPOLOGY_PCORE;
-		else if (cpumask_test_cpu(cpu, sched_ecore_mask))
-			cpu_topo += CPU_TOPOLOGY_ECORE;
+		cpumask_t *topo = per_cpu(cpu_affinity_masks, cpu);
+		int cpu_topo __maybe_unused;
 
-		if (cpu_topo)
-			per_cpu(sched_cpu_topo, cpu) = cpu_topo;
-
-		topo = per_cpu(cpu_affinity_masks, cpu);
+		sched_refresh_cpu_topology(cpu);
+		cpu_topo = per_cpu(sched_cpu_topo, cpu);
 
 		bitmap_complement(cpumask_bits(topo), cpumask_bits(cpumask_of(cpu)),
 				  nr_cpumask_bits);
@@ -362,12 +418,12 @@ static inline void sched_init_topology(void)
 #endif /* CONFIG_SCHED_SMT */
 		TOPOLOGY_CPUMASK(cluster, topology_cluster_cpumask(cpu), false);
 
-		per_cpu(sd_llc_id, cpu) = cpumask_first(cpu_coregroup_mask(cpu));
 		TOPOLOGY_CPUMASK(coregroup, cpu_coregroup_mask(cpu), false);
 
 		TOPOLOGY_CPUMASK(core, topology_core_cpumask(cpu), false);
 
-		TOPOLOGY_CPUMASK(others, cpu_online_mask, true);
+		/* A CPU absent at boot can become eligible without rebuilding rings. */
+		TOPOLOGY_CPUMASK(others, cpu_possible_mask, true);
 
 		per_cpu(cpu_affinity_end_mask, cpu) = topo;
 
