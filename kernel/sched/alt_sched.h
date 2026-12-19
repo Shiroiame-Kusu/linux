@@ -178,6 +178,7 @@ struct alt_local_queue {
 	unsigned int best;
 	unsigned int fair_slices;
 	unsigned int fair_cursor;
+	struct task_struct *yield_target;
 	struct task_struct *head[SCHED_QUEUE_BITS];
 };
 

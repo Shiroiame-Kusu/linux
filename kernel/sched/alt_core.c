@@ -5650,7 +5650,8 @@ static struct task_struct *drain_preempt_list(struct rq *rq)
 			migrate_preempt_task(p, cpu);
 		} else if (p->nr_cpus_allowed == 1 || is_migration_disabled(p)) {
 			local_enqueue(rq, p, prio);
-		} else if (prio < best_prio) {
+		} else if (prio < best_prio ||
+			   (prio == best_prio && p == rq->local.yield_target)) {
 			if (best)
 				migrate_preempt_task(best, cpu);
 			best_prio = prio;
@@ -5841,14 +5842,14 @@ static struct task_struct *pick_range(struct rq *rq, struct task_struct *incomin
 		int rank = task_sched_prio(incoming);
 
 		if (rank >= first && rank < limit &&
-		    rank < prio) {
+		    (rank < prio || (rank == prio && incoming == q->yield_target))) {
 			prio = rank;
 			local = incoming;
 		}
 	}
 
 	bound = prio;
-	if (local && test_bit(prio, q->won_tie))
+	if (local && local != q->yield_target && test_bit(prio, q->won_tie))
 		bound++;
 	if (bound > first && srq_has_work(rq_srq(rq))) {
 		global = pick_grq(rq, first, bound, rotate || bound > prio);
@@ -5888,7 +5889,7 @@ repick:
 	if (!incoming && !q->nr && !srq_has_work(rq_srq(rq))) {
 		next = NULL;
 	} else if (expired && !blocked && rank >= MIN_SCHED_NORMAL_PRIO &&
-		   rank < USER_IDLE_SCHED_PRIO &&
+		   rank < USER_IDLE_SCHED_PRIO && !q->yield_target &&
 		   ++q->fair_slices == BMQ_SERVICE_INTERVAL) {
 		int start = q->fair_cursor;
 
@@ -5906,6 +5907,7 @@ repick:
 	} else {
 		next = pick_range(rq, incoming, 0, limit, false);
 	}
+	q->yield_target = NULL;
 	if (incoming && next != incoming)
 		migrate_preempt_task(incoming, cpu);
 	if (next)
@@ -6008,11 +6010,8 @@ picked:
  * caller yields as sched_yield() does. Only the turn changes hands, not
  * priority. The pick after the yield runs @p if @p is no worse than the
  * caller once the yield has deboosted it (the expiry admits equals) and no
- * worse than anything waiting in the grq (ties go to the list). A worse @p
- * is refused outright. If something strictly better waits in the grq, it
- * takes the CPU whatever happens to @p, so the caller just yields and @p
- * keeps its place in its bucket rather than being moved there only to lose.
- * The grq bitmap is read racily; it only chooses between the two.
+ * worse than any eligible alternative. The picker checks this after
+ * handoff because a higher GRQ bit can represent unrelated affinity.
  *
  * A grq task can always be moved (none is migration-disabled), and one
  * already on this CPU's preempt_list needs no move. One on another CPU's
@@ -6054,23 +6053,15 @@ int yield_to_task(struct task_struct *p)
 		if (!is_cpu_allowed(p, cpu) || prio > task_sched_prio_yielded(curr))
 			goto out;
 
-		handoff = !srq_has_below(cpu, prio);
-		if (handoff) {
-			raw_spinlock_t *lock = &srq->bucket[idx].lock;
-			bool dequeued;
-
-			/* As __task_modify_lock() takes a grq task off its bucket. */
-			raw_spin_lock(lock);
-			dequeued = task_on_rq_queued(p) && !p->on_cpu &&
-				   idx == READ_ONCE(p->__sched_prio) &&
-				   SRQ_DEQUEUE_TASK(srq, p, {
-					WRITE_ONCE(p->on_rq, TASK_ON_RQ_MIGRATING);
-				   });
-			raw_spin_unlock(lock);
-			/* Picked meanwhile, or the enqueue race SRQ_DEQUEUE_TASK() allows. */
-			if (!dequeued)
-				goto out;
-		}
+		raw_spin_lock(&srq->bucket[idx].lock);
+		handoff = task_on_rq_queued(p) && !p->on_cpu &&
+			  idx == READ_ONCE(p->__sched_prio) &&
+			  SRQ_DEQUEUE_TASK(srq, p, {
+				WRITE_ONCE(p->on_rq, TASK_ON_RQ_MIGRATING);
+			  });
+		raw_spin_unlock(&srq->bucket[idx].lock);
+		if (!handoff)
+			goto out;
 	} else if (task_on_rq_preempt(p) && READ_ONCE(p->wake_cpu) == cpu) {
 		if (!preempt_task_can_run_on(p, cpu) || prio > task_sched_prio_yielded(curr))
 			goto out;
@@ -6086,6 +6077,9 @@ int yield_to_task(struct task_struct *p)
 	yield_task(rq);
 	if (handoff)
 		preempt_list_add_locked(p, rq);
+	if (p->local_prio >= 0)
+		local_move_first(rq, p);
+	rq->local.yield_target = p;
 	schedstat_inc(rq->yld_count);
 	raw_spin_unlock(&rq->lock);
 	ret = 1;
