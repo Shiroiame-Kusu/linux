@@ -137,6 +137,9 @@ struct sched_run_queue grq ____cacheline_aligned_in_smp;
 
 DEFINE_PER_CPU_SHARED_ALIGNED(struct llist_head, preempt_list) = { NULL };
 
+/* Count runnable transitions, including local waiters, exactly once. */
+static DEFINE_PER_CPU(int, alt_nr_running);
+
 #ifndef prepare_arch_switch
 # define prepare_arch_switch(next)	do { } while (0)
 #endif
@@ -1684,6 +1687,7 @@ static __always_inline void notify_queued_task(struct task_struct *p)
 
 static void block_task(struct rq *rq, struct task_struct *p)
 {
+	this_cpu_dec(alt_nr_running);
 	sched_task_deactivate(p, rq);
 
 #ifdef CONFIG_POSIX_TIMERS
@@ -2874,6 +2878,7 @@ static inline void ttwu_do_activate(struct task_struct *p, int wake_flags)
 	struct sched_run_queue *srq = cpu_srq(0);
 	struct rq *rq;
 
+	this_cpu_inc(alt_nr_running);
 	if (p->sched_contributes_to_load)
 		this_cpu_dec(grq_nr_uninterruptible);
 
@@ -3937,6 +3942,7 @@ void wake_up_new_task(struct task_struct *p)
 
 	raw_spin_lock_irqsave(&p->pi_lock, flags);
 
+	this_cpu_inc(alt_nr_running);
 	trace_sched_wakeup_new(p);
 	sched_info_wakeup(p);
 
@@ -4592,7 +4598,7 @@ DEFINE_PER_CPU(int, grq_nr_queued);
 DEFINE_PER_CPU(int, grq_nr_uninterruptible);
 
 /*
- * Exact grq length, for the few that need a count (nr_running(), loadavg).
+ * Exact grq length, for the debugfs snapshot.
  * A task is counted on the CPU that enqueued it and discounted on the one
  * that dequeued it, so only the sum means anything; read locklessly it can
  * catch a dequeue before its enqueue, hence the clamp.
@@ -4626,13 +4632,13 @@ unsigned int nr_uninterruptible(void)
 
 unsigned int nr_running(void)
 {
-	/*
-	 * Busy CPUs counted directly. The old "active minus idle" wraps to
-	 * ~4 billion as soon as the idle mask holds more CPUs than are active
-	 * and queued -- as it could while a suspend was taking CPUs down,
-	 * when every dead CPU stayed in it.
-	 */
-	return grq_nr_queued_sum() + cpumask_weight_andnot(cpu_active_mask, sched_idle_mask);
+	int cpu, sum = 0;
+
+	/* A task may block elsewhere, so only the sum is meaningful. */
+	for_each_possible_cpu(cpu)
+		sum += READ_ONCE(per_cpu(alt_nr_running, cpu));
+
+	return max(sum, 0);
 }
 
 /*

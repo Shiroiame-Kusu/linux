@@ -73,7 +73,7 @@ static inline int task_sched_prio(const struct task_struct *p)
 
 static inline int task_running_nice(struct task_struct *p)
 {
-	return (p->prio + p->boost_prio > DEFAULT_PRIO);
+	return task_nice(p) > 0;
 }
 
 static inline void sched_update_rq_clock(struct rq *rq) {}
