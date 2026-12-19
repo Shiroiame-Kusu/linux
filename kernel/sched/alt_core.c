@@ -1173,7 +1173,7 @@ void yield_task(struct rq *rq)
 {
 	struct task_struct *p;
 
-	if (!sched_yield_type)
+	if (!READ_ONCE(sched_yield_type))
 		return;
 
 	p = current;
@@ -5940,7 +5940,7 @@ int yield_to_task(struct task_struct *p)
 	struct rq *rq;
 
 	/* With sched_yield() disabled there is no yield to hand over. */
-	if (!READ_ONCE(sysctl_sched_yield_to) || !sched_yield_type || p == curr)
+	if (!READ_ONCE(sysctl_sched_yield_to) || !READ_ONCE(sched_yield_type) || p == curr)
 		return 0;
 
 	/*

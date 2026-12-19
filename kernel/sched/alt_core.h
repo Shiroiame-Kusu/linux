@@ -465,6 +465,7 @@ DEFINE_LOCK_GUARD_1(task_rq_lock, struct task_struct,
 		    task_rq_unlock(_T->rq, _T->lock, &_T->rf),
 		    struct rq *rq; struct rq_flags rf)
 
+extern int sched_yield_type;
 extern void yield_task(struct rq *rq);
 extern int yield_to_task(struct task_struct *p);
 

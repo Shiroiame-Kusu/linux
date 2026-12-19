@@ -1476,9 +1476,6 @@ static void do_sched_yield(void)
 #ifdef CONFIG_SCHED_ALT
 	yield_task(rq);
 #else /* !CONFIG_SCHED_ALT */
-	rq = this_rq_lock_irq(&rf);
-
-	schedstat_inc(rq->yld_count);
 	rq->donor->sched_class->yield_task(rq);
 #endif /* !CONFIG_SCHED_ALT */
 
@@ -1499,6 +1496,11 @@ static void do_sched_yield(void)
  */
 SYSCALL_DEFINE0(sched_yield)
 {
+#ifdef CONFIG_SCHED_ALT
+	/* The kernel's yield() still provides a scheduling point. */
+	if (unlikely(!READ_ONCE(sched_yield_type)))
+		return 0;
+#endif
 	do_sched_yield();
 	return 0;
 }
