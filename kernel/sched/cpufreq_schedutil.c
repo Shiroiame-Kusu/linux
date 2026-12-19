@@ -255,14 +255,15 @@ static void sugov_get_util(struct sugov_cpu *sg_cpu, unsigned long boost)
 	if (!scx_switched_all())
 		util += cpu_util_cfs_boost(sg_cpu->cpu);
 	util = effective_cpu_util(sg_cpu->cpu, util, &min, &max);
+#else
+	/* ALT has no bandwidth clamps. Allow the full range for adjust_perf(). */
+	unsigned long min = 0, max = arch_scale_cpu_capacity(sg_cpu->cpu);
+	unsigned long util = rq_load_util(cpu_rq(sg_cpu->cpu), max);
+#endif
 	util = max(util, boost);
 	sg_cpu->bw_min = min;
 	sg_cpu->bw_max = max;
 	sg_cpu->util = sugov_effective_cpu_perf(sg_cpu->cpu, util, min, max);
-#else /* CONFIG_SCHED_ALT */
-	sg_cpu->bw_min = 0;
-	sg_cpu->util = rq_load_util(cpu_rq(sg_cpu->cpu), arch_scale_cpu_capacity(sg_cpu->cpu));
-#endif /* CONFIG_SCHED_ALT */
 }
 
 /**
@@ -426,7 +427,7 @@ static inline void ignore_dl_rate_limit(struct sugov_cpu *sg_cpu)
 {
 #ifndef CONFIG_SCHED_ALT
 	if (cpu_bw_dl(cpu_rq(sg_cpu->cpu)) > sg_cpu->bw_min)
-		sg_cpu->sg_policy->limits_changed = true;
+		sg_cpu->sg_policy->need_freq_update = true;
 #endif
 }
 
@@ -693,6 +694,11 @@ static int sugov_kthread_create(struct sugov_policy *sg_policy)
 	struct task_struct *thread;
 	struct sched_attr attr = {
 		.size		= sizeof(struct sched_attr),
+#ifdef CONFIG_SCHED_ALT
+		/* ALT has no deadline class. Use the priority of sched_set_fifo(). */
+		.sched_policy	= SCHED_FIFO,
+		.sched_priority	= MAX_RT_PRIO / 2,
+#else
 		.sched_policy	= SCHED_DEADLINE,
 		.sched_flags	= SCHED_FLAG_SUGOV,
 		.sched_nice	= 0,
@@ -704,6 +710,7 @@ static int sugov_kthread_create(struct sugov_policy *sg_policy)
 		.sched_runtime	= NSEC_PER_MSEC,
 		.sched_deadline = 10 * NSEC_PER_MSEC,
 		.sched_period	= 10 * NSEC_PER_MSEC,
+#endif
 	};
 	struct cpufreq_policy *policy = sg_policy->policy;
 	int ret;
@@ -723,10 +730,10 @@ static int sugov_kthread_create(struct sugov_policy *sg_policy)
 	}
 
 	ret = sched_setattr_nocheck(thread, &attr);
-
 	if (ret) {
 		kthread_stop(thread);
-		pr_warn("%s: failed to set SCHED_DEADLINE\n", __func__);
+		pr_warn("%s: failed to set scheduling policy %u: %d\n",
+			__func__, attr.sched_policy, ret);
 		return ret;
 	}
 

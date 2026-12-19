@@ -644,7 +644,8 @@ static void update_rq_clock_task(struct rq *rq, s64 delta)
 	rq->clock_task += delta;
 
 #ifdef CONFIG_HAVE_SCHED_AVG_IRQ
-	if ((irq_delta + steal))
+	/* Only the trace hook consumes IRQ PELT under ALT. */
+	if (trace_pelt_irq_tp_enabled() && (irq_delta + steal))
 		update_irq_load_avg(rq, irq_delta + steal);
 #endif
 }
@@ -660,47 +661,46 @@ static inline void update_rq_clock(struct rq *rq)
 	update_rq_clock_task(rq, delta);
 }
 
+#define RQ_LOAD_BLOCK_SHIFT	17
+#define RQ_LOAD_BLOCK_NS	(1U << RQ_LOAD_BLOCK_SHIFT)
+#define RQ_LOAD_BLOCK_MASK	(RQ_LOAD_BLOCK_NS - 1)
+
 /*
- * RQ Load update routine
+ * Account [load_stamp, clock) under rq->lock, before changing rq->curr
+ * on every idle transition. Each completed block contributes one bit,
+ * set if busy for at least half the block, weighted by recency.
  */
-#define RQ_LOAD_HISTORY_BITS		(sizeof(s32) * 8ULL)
-#define RQ_UTIL_SHIFT			(8)
-#define RQ_LOAD_HISTORY_TO_UTIL(l)	(((l) >> (RQ_LOAD_HISTORY_BITS - 1 - RQ_UTIL_SHIFT)) & 0xff)
-
-#define LOAD_BLOCK(t)		((t) >> 17)
-#define LOAD_HALF_BLOCK(t)	((t) >> 16)
-#define BLOCK_MASK(t)		((t) & ((0x01 << 18) - 1))
-#define LOAD_BLOCK_BIT(b)	(1UL << (RQ_LOAD_HISTORY_BITS - 1 - (b)))
-#define CURRENT_LOAD_BIT	LOAD_BLOCK_BIT(0)
-
-static inline void rq_load_update(struct rq *rq)
+static inline void rq_load_update(struct rq *rq, bool active)
 {
-	u64 time = rq->clock;
-	u64 delta = min(LOAD_BLOCK(time) - LOAD_BLOCK(rq->load_stamp), RQ_LOAD_HISTORY_BITS - 1);
-	u64 prev = !!(rq->load_history & CURRENT_LOAD_BIT);
-	u64 curr = (rq->curr != rq->idle);
+	u64 now = rq->clock, stamp = rq->load_stamp;
+	u64 blocks = (now >> RQ_LOAD_BLOCK_SHIFT) - (stamp >> RQ_LOAD_BLOCK_SHIFT);
+	bool busy = rq->curr != rq->idle;
 
-	if (delta) {
-		rq->load_history = rq->load_history >> delta;
+	if (blocks) {
+		unsigned int history = rq->load_history >> 1;
+		unsigned int runtime = rq->load_block;
 
-		if (delta < RQ_UTIL_SHIFT) {
-			rq->load_block += (~BLOCK_MASK(rq->load_stamp)) * prev;
-			if (!!LOAD_HALF_BLOCK(rq->load_block) ^ curr)
-				rq->load_history ^= LOAD_BLOCK_BIT(delta);
+		/* Finish the partial block, then shift in any whole blocks. */
+		if (busy) {
+			runtime += RQ_LOAD_BLOCK_NS - (stamp & RQ_LOAD_BLOCK_MASK);
+			history |= U8_MAX << BITS_PER_BYTE;
 		}
-
-		rq->load_block = BLOCK_MASK(time) * prev;
-	} else {
-		rq->load_block += (time - rq->load_stamp) * prev;
+		if (runtime >= RQ_LOAD_BLOCK_NS / 2)
+			history |= BIT(BITS_PER_BYTE - 1);
+		rq->load_history = history >> min_t(u64, blocks - 1, BITS_PER_BYTE);
+		rq->load_block = busy ? now & RQ_LOAD_BLOCK_MASK : 0;
+	} else if (busy) {
+		rq->load_block += now - stamp;
 	}
-	if (prev ^ curr)
-		rq->load_history ^= CURRENT_LOAD_BIT;
-	rq->load_stamp = time;
+	rq->load_stamp = now;
+
+	/* A shared policy can sample us while our tick is stopped in idle. */
+	WRITE_ONCE(rq->load_util, active ? rq->load_history : 0);
 }
 
 unsigned long rq_load_util(struct rq *rq, unsigned long max)
 {
-	return RQ_LOAD_HISTORY_TO_UTIL(rq->load_history) * (max >> RQ_UTIL_SHIFT);
+	return READ_ONCE(rq->load_util) * max / U8_MAX;
 }
 
 unsigned long sched_cpu_util(int cpu)
@@ -735,7 +735,7 @@ static inline void cpufreq_update_util(struct rq *rq, unsigned int flags)
 {
 	struct update_util_data *data;
 
-	rq_load_update(rq);
+	rq_load_update(rq, true);
 	data = rcu_dereference_sched(*per_cpu_ptr(&cpufreq_update_util_data, cpu_of(rq)));
 	if (data)
 		data->func(data, rq_clock(rq), flags);
@@ -743,7 +743,7 @@ static inline void cpufreq_update_util(struct rq *rq, unsigned int flags)
 #else /* !CONFIG_CPU_FREQ: */
 static inline void cpufreq_update_util(struct rq *rq, unsigned int flags)
 {
-	rq_load_update(rq);
+	rq_load_update(rq, true);
 }
 #endif /* !CONFIG_CPU_FREQ */
 
@@ -1567,12 +1567,6 @@ static inline void activate_task(struct task_struct *p, struct sched_run_queue *
 
 				WRITE_ONCE(p->__state, TASK_RUNNING);
 			});
-	/*
-	 * If in_iowait is set, the code below may not trigger any cpufreq
-	 * utilization updates, so do it here explicitly with the IOWAIT flag
-	 * passed.
-	 */
-	//cpufreq_update_util(rq, SCHED_CPUFREQ_IOWAIT * p->in_iowait);
 }
 
 static inline bool is_cpu_allowed(struct task_struct *p, int cpu);
@@ -6265,6 +6259,8 @@ picked:
 
 		/*printk(KERN_INFO "sched: %px -> %px\n", prev, next);*/
 		rq->nr_switches++;
+		if (prev == rq->idle || next == rq->idle)
+			rq_load_update(rq, next != rq->idle);
 		/*
 		 * RCU users of rcu_dereference(rq->curr) may not see
 		 * changes to task_struct made by pick_next_task().

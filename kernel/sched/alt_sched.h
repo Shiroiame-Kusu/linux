@@ -242,9 +242,10 @@ struct rq {
 	u64 prev_steal_time_rq;
 #endif /* CONFIG_PARAVIRT_TIME_ACCOUNTING */
 
-	/* For genenal cpu load util */
-	s32 load_history;
-	u64 load_block;
+	/* Last eight completed load blocks, newest in the high bit. */
+	u8 load_history;
+	u8 load_util;	/* Published history, zero while idle */
+	u32 load_block;	/* Busy nanoseconds in the current block */
 	u64 load_stamp;
 
 	/* calc_load related fields */
