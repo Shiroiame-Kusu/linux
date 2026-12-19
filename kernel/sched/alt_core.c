@@ -1978,11 +1978,21 @@ void set_cpus_allowed_force(struct task_struct *p, const struct cpumask *new_mas
 	struct rq_flags rf;
 
 	lockdep_assert_held(&p->pi_lock);
-	__task_modify_lock(p, &rf);
+	if (unlikely(task_on_rq_migrating(p))) {
+		/*
+		 * Fallback during wakeup_modified_task(): this pi_lock owner
+		 * already detached the task. Taking the modify lock again
+		 * would wait for our own requeue. Only reacquire the rq lock.
+		 */
+		struct rq *rq = task_rq(p);
 
-	do_set_cpus_allowed(p, &ac);
-
-	__task_modify_unlock(p, &rf);
+		guard(raw_spinlock)(&rq->lock);
+		do_set_cpus_allowed(p, &ac);
+	} else {
+		__task_modify_lock(p, &rf);
+		do_set_cpus_allowed(p, &ac);
+		__task_modify_unlock(p, &rf);
+	}
 
 	/*
 	 * Because this is called with p->pi_lock held, it is not possible
@@ -2168,6 +2178,18 @@ out:
 	}
 
 	return dest_cpu;
+}
+
+/*
+ * A multi-CPU affinity can lose its last active CPU while a task sleeps.
+ * Repair it before publication, when pi_lock still excludes another waker.
+ * Single-CPU wakes already check the chosen CPU under the target rq lock.
+ */
+static inline void wakeup_check_affinity(struct task_struct *p)
+{
+	if (unlikely(p->nr_cpus_allowed < nr_cpu_ids &&
+		     !cpumask_intersects(p->cpus_ptr, cpu_active_mask)))
+		select_fallback_rq(task_cpu(p), p);
 }
 
 static inline void __resched_cpu(const int cpu)
@@ -2404,8 +2426,15 @@ static __always_inline void wakeup_preempt_on_rq(struct task_struct *p, struct r
 
 void wakeup_modified_task(struct task_struct *p)
 {
+	struct rq *rq;
 	int kick_cpu;
-	struct rq *rq = wakeup_rq_trylock(p, &kick_cpu);
+
+	/*
+	 * CPU teardown may have scanned the GRQ while a priority change
+	 * held this task off its bucket. Recheck before publishing it.
+	 */
+	wakeup_check_affinity(p);
+	rq = wakeup_rq_trylock(p, &kick_cpu);
 
 	if (rq) {
 		preempt_on_rq(p, rq);
@@ -2953,6 +2982,8 @@ static inline void ttwu_do_activate(struct task_struct *p, int wake_flags)
 		atomic_dec(&task_rq(p)->nr_iowait);
 	}
 
+	if (p->nr_cpus_allowed > 1 && !is_migration_disabled(p))
+		wakeup_check_affinity(p);
 	trace_sched_wakeup(p);
 	/* Preserve the delay-accounting boundary for IO and traced wakes. */
 	sched_info_wakeup(p, p->in_iowait || trace_sched_wakeup_enabled() ?
@@ -4007,6 +4038,7 @@ void wake_up_new_task(struct task_struct *p)
 
 	raw_spin_lock_irqsave(&p->pi_lock, flags);
 
+	wakeup_check_affinity(p);
 	this_cpu_inc(alt_nr_running);
 	trace_sched_wakeup_new(p);
 	sched_info_wakeup(p, local_clock());
@@ -5536,7 +5568,7 @@ static __always_inline void move_preempt_task(struct task_struct *p, const int c
 	kick_preempt_cpu(cpu);
 }
 
-static __always_inline int preempt_task_unique_cpu(struct task_struct *p)
+static __always_inline int first_allowed_cpu(struct task_struct *p)
 {
 	int cpu;
 
@@ -5573,8 +5605,9 @@ static noinline void migrate_preempt_task(struct task_struct *p, const int cpu)
 			return;
 		}
 
-		dest_cpu = preempt_task_unique_cpu(p);
-		if (WARN_ON_ONCE(dest_cpu >= nr_cpu_ids)) {
+		dest_cpu = first_allowed_cpu(p);
+		if (unlikely(dest_cpu >= nr_cpu_ids)) {
+			/* CPU teardown repairs the mask outside the rq lock. */
 			requeue_preempt_task(p, cpu);
 			return;
 		}
@@ -7491,6 +7524,34 @@ static void balance_push_set(int cpu, bool on)
 }
 
 /*
+ * A runnable waiter restricted to the outgoing CPU never gets a normal
+ * wakeup through select_fallback_rq(). Repair it here, with pi_lock taken
+ * before any rq lock. Only this CPU drains its ingress, so disabling IRQs
+ * keeps the nodes stable while remote producers may still prepend.
+ */
+static bool hotplug_local_empty(struct rq *rq)
+{
+	struct llist_head *head = this_cpu_ptr(&preempt_list);
+	int cpu = cpu_of(rq);
+	struct task_struct *p;
+
+	if (rq_has_pinned_tasks(rq))
+		return false;
+	if (is_preempt_list_empty(cpu))
+		return true;
+
+	guard(irqsave)();
+	llist_for_each_entry(p, READ_ONCE(head->first), pq_node) {
+		guard(raw_spinlock)(&p->pi_lock);
+
+		if (!is_migration_disabled(p) && !is_cpu_allowed(p, cpu))
+			select_fallback_rq(cpu, p);
+	}
+	/* The next pick re-places the repaired tasks and wakes this waiter. */
+	return false;
+}
+
+/*
  * Invoked from a CPUs hotplug control thread after the CPU has been marked
  * inactive. All tasks which are not per CPU kernel threads are either
  * pushed off this CPU now via balance_push() or placed on a different CPU
@@ -7499,10 +7560,8 @@ static void balance_push_set(int cpu, bool on)
 static void balance_hotplug_wait(void)
 {
 	struct rq *rq = this_rq();
-	int cpu = cpu_of(rq);
 
-	rcuwait_wait_event(&rq->hotplug_wait, !rq_has_pinned_tasks(rq) &&	\
-			   is_preempt_list_empty(cpu), TASK_UNINTERRUPTIBLE);
+	rcuwait_wait_event(&rq->hotplug_wait, hotplug_local_empty(rq), TASK_UNINTERRUPTIBLE);
 }
 
 #else /* !CONFIG_HOTPLUG_CPU: */
@@ -7735,6 +7794,46 @@ int sched_cpu_starting(unsigned int cpu)
 #ifdef CONFIG_HOTPLUG_CPU
 
 /*
+ * The GRQ outlives every rq. If an affinity spans several CPUs which are
+ * unplugged in succession, even queued work can lose its last CPU. After
+ * local evacuation and the hotplug grace period, inspect the affected
+ * buckets, never nesting pi_lock inside a bucket lock. A successful
+ * fallback removes the task from this set, so restart after each repair.
+ */
+static void hotplug_rehome_grq(int cpu)
+{
+	int idx;
+
+	for_each_set_bit(idx, grq.bitmap, SCHED_QUEUE_BITS) {
+		struct srq_bucket *bucket = &grq.bucket[idx];
+		struct task_struct *p, *stuck;
+
+		do {
+			stuck = NULL;
+			raw_spin_lock_irq(&bucket->lock);
+			if (!llist_empty(&grq.arrivals[idx].head))
+				srq_bucket_refill(&grq, idx);
+			list_for_each_entry(p, &bucket->fifo, pq_fifo) {
+				if (!p->pq_any_cpu && cpumask_test_cpu(cpu, p->cpus_ptr) &&
+				    first_allowed_cpu(p) >= nr_cpu_ids) {
+					stuck = get_task_struct(p);
+					break;
+				}
+			}
+			raw_spin_unlock_irq(&bucket->lock);
+			if (stuck) {
+				raw_spin_lock_irq(&stuck->pi_lock);
+				if (READ_ONCE(stuck->__sched_prio) >= 0 &&
+				    first_allowed_cpu(stuck) >= nr_cpu_ids)
+					select_fallback_rq(cpu, stuck);
+				raw_spin_unlock_irq(&stuck->pi_lock);
+				put_task_struct(stuck);
+			}
+		} while (stuck);
+	}
+}
+
+/*
  * Invoked immediately before the stopper thread is invoked to bring the
  * CPU down completely. At this point all per CPU kthreads except the
  * hotplug thread (current) and the stopper thread (inactive) have been
@@ -7748,6 +7847,7 @@ int sched_cpu_starting(unsigned int cpu)
 int sched_cpu_wait_empty(unsigned int cpu)
 {
 	balance_hotplug_wait();
+	hotplug_rehome_grq(cpu);
 	sched_force_init_mm();
 	return 0;
 }
