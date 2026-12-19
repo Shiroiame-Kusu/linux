@@ -1091,6 +1091,11 @@ static void worker_leave_idle(struct worker *worker)
 	worker_clr_flags(worker, WORKER_IDLE);
 	pool->nr_idle--;
 	list_del_init(&worker->entry);
+#ifdef CONFIG_SCHED_ALT
+	/* A later sleep inside a work item is unrelated to this pool kick. */
+	if (worker->task && READ_ONCE(worker->task->wq_wake_cpu) >= 0)
+		WRITE_ONCE(worker->task->wq_wake_cpu, -1);
+#endif
 }
 
 /**
@@ -1259,6 +1264,17 @@ static void kick_bh_pool(struct worker_pool *pool)
 		raise_softirq_irqoff(TASKLET_SOFTIRQ);
 }
 
+#ifdef CONFIG_SMP
+static inline int worker_wake_cpu(struct task_struct *p)
+{
+#ifdef CONFIG_SCHED_ALT
+	return task_cpu(p);
+#else
+	return READ_ONCE(p->wake_cpu);
+#endif
+}
+#endif
+
 /**
  * kick_pool_pick - select an idle worker to kick, deferring the wakeup
  * @pool: pool to kick
@@ -1267,7 +1283,7 @@ static void kick_bh_pool(struct worker_pool *pool)
  * Like kick_pool() but, for a regular (non-BH) pool, returns the picked
  * worker's task via @wakep instead of waking it, so the caller can issue the
  * wakeup after dropping pool->lock (the wakeup takes rq->lock). Worker
- * selection, wake_cpu setup and the BH kick still happen under the lock.
+ * selection, wakeup placement hints and the BH kick still happen under the lock.
  * Returns whether a worker was selected or kicked.
  *
  * Must be called with @pool->lock held.
@@ -1291,17 +1307,15 @@ static bool kick_pool_pick(struct worker_pool *pool, struct task_struct **wakep)
 
 	p = worker->task;
 
-#ifndef CONFIG_SCHED_ALT
 #ifdef CONFIG_SMP
 	/*
 	 * Idle @worker is about to execute @work and waking up provides an
-	 * opportunity to migrate @worker at a lower cost by setting the task's
-	 * wake_cpu field. Let's see if we want to move @worker to improve
-	 * execution locality.
+	 * opportunity to migrate @worker at a lower cost. ALT reserves
+	 * wake_cpu for preempt_list ownership, so use a separate hint there.
 	 *
 	 * We're waking the worker that went idle the latest and there's some
 	 * chance that @worker is marked idle but hasn't gone off CPU yet. If
-	 * so, setting the wake_cpu won't do anything. As this is a best-effort
+	 * so, setting the hint won't do anything. As this is a best-effort
 	 * optimization and the race window is narrow, let's leave as-is for
 	 * now. If this becomes pronounced, we can skip over workers which are
 	 * still on cpu when picking an idle worker.
@@ -1310,19 +1324,21 @@ static bool kick_pool_pick(struct worker_pool *pool, struct task_struct **wakep)
 	 * its affinity scope. Repatriate.
 	 */
 	if (!pool->attrs->affn_strict &&
-	    !cpumask_test_cpu(READ_ONCE(p->wake_cpu),
-			      pool->attrs->__pod_cpumask)) {
+	    !cpumask_test_cpu(worker_wake_cpu(p), pool->attrs->__pod_cpumask)) {
 		struct work_struct *work = list_first_entry(&pool->worklist,
 						struct work_struct, entry);
 		int wake_cpu = cpumask_any_and_distribute(pool->attrs->__pod_cpumask,
 							  cpu_online_mask);
 		if (wake_cpu < nr_cpu_ids) {
+#ifdef CONFIG_SCHED_ALT
+			WRITE_ONCE(p->wq_wake_cpu, wake_cpu);
+#else
 			WRITE_ONCE(p->wake_cpu, wake_cpu);
+#endif
 			get_work_pwq(work)->stats[PWQ_STAT_REPATRIATED]++;
 		}
 	}
 #endif
-#endif /* !CONFIG_SCHED_ALT */
 	/* Track the last idle worker woken, used for stall diagnostics. */
 	pool->last_woken_worker = worker;
 
@@ -3497,10 +3513,14 @@ static void process_scheduled_works(struct worker *worker)
 static void set_pf_worker(bool val)
 {
 	mutex_lock(&wq_pool_attach_mutex);
-	if (val)
+	if (val) {
+#ifdef CONFIG_SCHED_ALT
+		WRITE_ONCE(current->wq_wake_cpu, -1);
+#endif
 		current->flags |= PF_WQ_WORKER;
-	else
+	} else {
 		current->flags &= ~PF_WQ_WORKER;
+	}
 	mutex_unlock(&wq_pool_attach_mutex);
 }
 

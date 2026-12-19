@@ -2107,6 +2107,38 @@ static inline void __resched_cpu(const int cpu)
 }
 
 /*
+ * A level is only a hint until we hold the target rq lock. In particular an
+ * SMT sibling can publish this CPU in a fully idle group as it leaves idle.
+ * Do not promise a task to a busy CPU on that evidence. A promotion searches
+ * only the topology levels, so it also needs the idle class to still match.
+ */
+static inline struct rq *try_wakeup_candidate(struct task_struct *p, int cpu,
+					     int level, int sched_prio, int *kick_cpu)
+{
+	struct rq *rq = cpu_rq(cpu);
+	int prio;
+
+	if (!raw_spin_trylock(&rq->lock)) {
+		if (*kick_cpu >= nr_cpu_ids && is_cpu_allowed(p, cpu))
+			*kick_cpu = cpu;
+		return NULL;
+	}
+
+	prio = READ_ONCE(cpu_prio(cpu));
+	if (likely(rq->online && is_cpu_allowed(p, cpu))) {
+		if (level < SCHED_LEVELS - 1 - IDLE_TASK_SCHED_PRIO) {
+			if (prio == IDLE_TASK_SCHED_PRIO &&
+			    cpumask_test_cpu(cpu, cpu_sched_prio_mask + level))
+				return rq;
+		} else if (sched_prio < prio) {
+			return rq;
+		}
+	}
+	raw_spin_unlock(&rq->lock);
+	return NULL;
+}
+
+/*
  * Scan for a CPU that a wakeup of @p may preempt: most-idle priority level
  * first, topologically closest to @p's previous CPU within each level.
  * Returns a locked rq on trylock success. When every candidate's lock is
@@ -2115,25 +2147,31 @@ static inline void __resched_cpu(const int cpu)
  * no candidate at all. @skip_cpu (-1 for none) excludes a CPU the caller
  * knows is not a valid target (typically itself).
  *
- * Each level is walked through its own mask, one topology ring at a time:
- * a level holds a handful of CPUs while @p's affinity usually spans all of
- * them, so walking the affinity and testing each CPU against the level --
- * as this used to -- visited every CPU of every ring for each level and was
- * most of the scan's cost (1.5% of all cycles on one line under hackbench).
- * Both walks visit candidates in the same order, so the CPU chosen is the
- * same; is_cpu_allowed() is what checks @p's affinity.
+ * Intersect the priority level, topology ring and affinity a word at a time.
+ * This skips unrelated CPUs even for a very narrow affinity without putting
+ * a full cpumask on the stack.
  */
 static inline struct rq *
 __wakeup_rq_trylock(struct task_struct *p, const int sched_prio,
 		    const int skip_cpu, int *kick_cpu)
 {
 	struct rq *rq;
-	int preempt_idx = SCHED_LEVELS - 1 - sched_prio, cpu = task_cpu(p);
-	const bool try_prev = cpu != skip_cpu && is_cpu_allowed(p, cpu);
-	cpumask_t *end_mask = per_cpu(cpu_affinity_end_mask, cpu);
-	unsigned long levels;
+	const int preempt_idx = SCHED_LEVELS - 1 - sched_prio;
+	int cpu = task_cpu(p), level;
+	const struct cpumask *end_mask;
+	bool try_prev;
 
 	*kick_cpu = nr_cpu_ids;
+
+	/* Non-strict workqueue pools can suggest a closer starting point. */
+	if (unlikely((p->flags & PF_WQ_WORKER) && READ_ONCE(p->__state) == TASK_WAKING)) {
+		int hint = READ_ONCE(p->wq_wake_cpu);
+
+		if ((unsigned int)hint < nr_cpu_ids && is_cpu_allowed(p, hint))
+			cpu = hint;
+	}
+	try_prev = cpu != skip_cpu && cpumask_test_cpu(cpu, p->cpus_ptr);
+	end_mask = per_cpu(cpu_affinity_end_mask, cpu);
 
 	/*
 	 * An idle previous CPU that is a P-core keeps the task, even with a
@@ -2147,42 +2185,44 @@ __wakeup_rq_trylock(struct task_struct *p, const int sched_prio,
 	 */
 	if (try_prev && SCHED_PCORE_IDLE_LEVEL < preempt_idx &&
 	    cpumask_test_cpu(cpu, cpu_sched_prio_mask + SCHED_PCORE_IDLE_LEVEL)) {
-		rq = cpu_rq(cpu);
-		if (raw_spin_trylock(&rq->lock))
+		rq = try_wakeup_candidate(p, cpu, SCHED_PCORE_IDLE_LEVEL, sched_prio, kick_cpu);
+		if (rq)
 			return rq;
-		*kick_cpu = cpu;
+		/* A contended previous CPU is already the fallback. */
+		if (*kick_cpu == cpu)
+			try_prev = false;
 	}
 
-	levels = sched_bits_below(cpu_sched_prio_bitmap, preempt_idx);
-	for (; levels; levels &= levels - 1) {
-		cpumask_t *mask;
-		const struct cpumask *prio_mask = cpu_sched_prio_mask + __ffs(levels);
+	for (level = sched_next_bit(cpu_sched_prio_bitmap, preempt_idx, 0);
+	     level < preempt_idx;
+	     level = sched_next_bit(cpu_sched_prio_bitmap, preempt_idx, level + 1)) {
+		const struct cpumask *mask, *prio_mask = cpu_sched_prio_mask + level;
 
-		/*
-		 * Only CPUs @p may run on right now: the levels hold online CPUs
-		 * only, but a CPU stays in them for a moment after it stops being
-		 * active, and callers such as wake_up_new_task() and
-		 * wakeup_modified_task() park @p on the rq returned here without
-		 * re-checking.
-		 */
 		if (try_prev && cpumask_test_cpu(cpu, prio_mask)) {
-			rq = cpu_rq(cpu);
-			if (raw_spin_trylock(&rq->lock))
+			rq = try_wakeup_candidate(p, cpu, level, sched_prio, kick_cpu);
+			if (rq)
 				return rq;
-			if (*kick_cpu >= nr_cpu_ids)
-				*kick_cpu = cpu;
+			if (*kick_cpu == cpu)
+				try_prev = false;
 		}
 		for (mask = per_cpu(cpu_affinity_masks, cpu); mask < end_mask; mask++) {
-			int i;
+			unsigned int word;
 
-			for_each_cpu_and (i, prio_mask, mask) {
-				if (i == skip_cpu || !is_cpu_allowed(p, i))
-					continue;
-				rq = cpu_rq(i);
-				if (raw_spin_trylock(&rq->lock))
-					return rq;
-				if (*kick_cpu >= nr_cpu_ids)
-					*kick_cpu = i;
+			for (word = 0; word < BITS_TO_LONGS(nr_cpu_ids); word++) {
+				unsigned long bits = READ_ONCE(cpumask_bits(prio_mask)[word]) &
+						     cpumask_bits(mask)[word] &
+						     cpumask_bits(p->cpus_ptr)[word];
+
+				for (; bits; bits &= bits - 1) {
+					int i = word * BITS_PER_LONG + __ffs(bits);
+
+					if (i == skip_cpu || i == cpu)
+						continue;
+					rq = try_wakeup_candidate(p, i, level,
+								  sched_prio, kick_cpu);
+					if (rq)
+						return rq;
+				}
 			}
 		}
 	}

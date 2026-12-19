@@ -922,6 +922,8 @@ struct task_struct {
 	unsigned long			rt_timeout;
 	unsigned long			rt_watchdog_stamp;
 #endif
+	/* PF_WQ_WORKER placement hint, independent of wake_cpu list ownership. */
+	int				wq_wake_cpu;
 #else /* !CONFIG_SCHED_ALT */
 	struct sched_entity		se;
 	struct sched_rt_entity		rt;

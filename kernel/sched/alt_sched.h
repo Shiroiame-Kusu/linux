@@ -484,19 +484,33 @@ extern void resched_cpu(int cpu);
 #define IDLE_TASK_PRIO		(MIN_NORMAL_PRIO + NORMAL_PRIO_NUM)
 
 /*
- * A snapshot of bits [0, @n) of a one-word scheduler bitmap -- the grq
- * bucket bitmap or cpu_sched_prio_bitmap. Their scans stop at a priority
- * known only at run time, and find_*_bit() inline only for compile-time
- * sizes, so every step of such a scan was an out-of-line call. Scanning the
- * returned word with __ffs() is a few instructions. A snapshot is all the
- * callers need: each of them tolerates bits changing under it.
+ * The priority maps are only three words on 64-bit. Keep variable-bound
+ * searches inline and sample each shared word once. Bits at or above the
+ * exclusive bound must never be returned, even in a partial final word.
  */
-static __always_inline unsigned long sched_bits_below(const unsigned long *map,
-						      const unsigned int n)
+static __always_inline unsigned int sched_next_bit(const unsigned long *map,
+						  unsigned int limit, unsigned int start)
 {
-	BUILD_BUG_ON(SCHED_LEVELS > BITS_PER_LONG);
+	unsigned int word = BIT_WORD(start);
+	unsigned long bits;
 
-	return n ? READ_ONCE(map[0]) & (~0UL >> (BITS_PER_LONG - n)) : 0;
+	if (start >= limit)
+		return limit;
+
+	bits = READ_ONCE(map[word]) & BITMAP_FIRST_WORD_MASK(start);
+	while (!bits) {
+		if (++word >= BITS_TO_LONGS(limit))
+			return limit;
+		bits = READ_ONCE(map[word]);
+	}
+
+	return min_t(unsigned int, limit, word * BITS_PER_LONG + __ffs(bits));
+}
+
+/* Only the six low topology bits participate in promotion. */
+static inline unsigned long sched_bits_below(const unsigned long *map, unsigned int n)
+{
+	return READ_ONCE(map[0]) & (BIT(n) - 1);
 }
 
 /*
