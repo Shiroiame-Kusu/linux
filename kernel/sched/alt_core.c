@@ -2865,11 +2865,11 @@ static inline void ttwu_do_wakeup(struct task_struct *p)
  * idle target's rq->clock can be milliseconds old), so this uses the waker's
  * local_clock(): sched_clock_cpu(), like every rq->clock.
  */
-static __always_inline void sched_info_wakeup(struct task_struct *p)
+static __always_inline void sched_info_wakeup(struct task_struct *p, u64 now)
 {
 #ifdef CONFIG_SCHED_INFO
 	if (!p->sched_info.last_queued)
-		p->sched_info.last_queued = local_clock();
+		p->sched_info.last_queued = now;
 #endif
 }
 
@@ -2877,7 +2877,9 @@ static inline void ttwu_do_activate(struct task_struct *p, int wake_flags)
 {
 	struct sched_run_queue *srq = cpu_srq(0);
 	struct rq *rq;
+	u64 now = local_clock();
 
+	sched_task_ttwu(p, now);
 	this_cpu_inc(alt_nr_running);
 	if (p->sched_contributes_to_load)
 		this_cpu_dec(grq_nr_uninterruptible);
@@ -2889,7 +2891,9 @@ static inline void ttwu_do_activate(struct task_struct *p, int wake_flags)
 	}
 
 	trace_sched_wakeup(p);
-	sched_info_wakeup(p);
+	/* Preserve the delay-accounting boundary for IO and traced wakes. */
+	sched_info_wakeup(p, p->in_iowait || trace_sched_wakeup_enabled() ?
+			  local_clock() : now);
 
 	if ((wake_flags & WF_CURRENT_CPU) && cpumask_test_cpu(smp_processor_id(), p->cpus_ptr)) {
 		rq = this_rq();
@@ -3083,7 +3087,6 @@ void sched_ttwu_pending(void *arg)
 		if (WARN_ON_ONCE(p->on_cpu))
 			smp_cond_load_acquire(&p->on_cpu, !VAL);
 
-		sched_task_ttwu(p);
 		ttwu_do_activate(p, 0);
 
 		raw_spin_unlock(&p->pi_lock);
@@ -3523,8 +3526,6 @@ int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 		 */
 		smp_cond_load_acquire(&p->on_cpu, !VAL);
 
-		sched_task_ttwu(p);
-
 		ttwu_do_activate(p, wake_flags);
 	}
 out:
@@ -3944,7 +3945,7 @@ void wake_up_new_task(struct task_struct *p)
 
 	this_cpu_inc(alt_nr_running);
 	trace_sched_wakeup_new(p);
-	sched_info_wakeup(p);
+	sched_info_wakeup(p, local_clock());
 
 	rq = wakeup_rq_trylock(p, &kick_cpu);
 

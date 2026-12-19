@@ -125,9 +125,9 @@ static inline void sched_task_sleep(struct task_struct *p, const struct rq *rq)
 	p->last_ran = rq->clock;
 }
 
-static inline void sched_task_ttwu(struct task_struct *p)
+static inline void sched_task_ttwu(struct task_struct *p, u64 now)
 {
-	s64 delta = local_clock() - p->last_ran;
+	s64 delta = now - p->last_ran;
 
 	/* One boost level per 4.19 ms slept, never more than the full range. */
 	if (likely(delta > 0))
