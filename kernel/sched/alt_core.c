@@ -5865,6 +5865,13 @@ static struct task_struct *pick_range(struct rq *rq, struct task_struct *incomin
 	return local;
 }
 
+/*
+ * Reserve one in eight ordinary expiries for a rotating nonempty BMQ
+ * rank. Waiting does not otherwise improve the rank of a CPU-bound task.
+ * RT (including PI) always wins and user idle never participates.
+ */
+#define BMQ_SERVICE_INTERVAL	8
+
 static struct task_struct *pick_next_task(int cpu, struct rq *rq, int expired)
 {
 	struct alt_local_queue *q = &rq->local;
@@ -5880,6 +5887,22 @@ repick:
 	incoming = drain_preempt_list(rq);
 	if (!incoming && !q->nr && !srq_has_work(rq_srq(rq))) {
 		next = NULL;
+	} else if (expired && !blocked && rank >= MIN_SCHED_NORMAL_PRIO &&
+		   rank < USER_IDLE_SCHED_PRIO &&
+		   ++q->fair_slices == BMQ_SERVICE_INTERVAL) {
+		int start = q->fair_cursor;
+
+		q->fair_slices = 0;
+		next = pick_range(rq, incoming, 0, MIN_SCHED_NORMAL_PRIO, true);
+		if (!next)
+			next = pick_range(rq, incoming, start, USER_IDLE_SCHED_PRIO, true);
+		if (!next && start != MIN_SCHED_NORMAL_PRIO)
+			next = pick_range(rq, incoming, MIN_SCHED_NORMAL_PRIO, start, true);
+		if (next && task_sched_prio(next) >= MIN_SCHED_NORMAL_PRIO) {
+			q->fair_cursor = task_sched_prio(next) + 1;
+			if (q->fair_cursor >= USER_IDLE_SCHED_PRIO)
+				q->fair_cursor = MIN_SCHED_NORMAL_PRIO;
+		}
 	} else {
 		next = pick_range(rq, incoming, 0, limit, false);
 	}
@@ -7847,6 +7870,7 @@ void __init sched_init(void)
 		rq->cpu = i;
 
 		rq->promote_level = -1;
+		rq->local.fair_cursor = MIN_SCHED_NORMAL_PRIO;
 
 #ifdef CONFIG_NO_HZ_COMMON
 		INIT_CSD(&rq->nohz_csd, nohz_csd_func, rq);

@@ -176,6 +176,8 @@ struct alt_local_queue {
 	DECLARE_BITMAP(won_tie, SCHED_QUEUE_BITS);
 	unsigned int nr;
 	unsigned int best;
+	unsigned int fair_slices;
+	unsigned int fair_cursor;
 	struct task_struct *head[SCHED_QUEUE_BITS];
 };
 
