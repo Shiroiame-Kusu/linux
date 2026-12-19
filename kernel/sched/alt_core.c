@@ -3687,6 +3687,13 @@ int sched_fork(u64 clone_flags, struct task_struct *p)
 	p->prio = current->normal_prio;
 
 	/*
+	 * An RT parent has zero active slack. Keep its saved default for
+	 * reset-on-fork and a later return to a non-RT policy.
+	 */
+	if (task_has_rt_policy(p))
+		p->default_timer_slack_ns = current->default_timer_slack_ns;
+
+	/*
 	 * Revert to default priority/policy on fork if requested.
 	 */
 	if (unlikely(p->sched_reset_on_fork)) {
@@ -3694,6 +3701,7 @@ int sched_fork(u64 clone_flags, struct task_struct *p)
 			p->policy = SCHED_NORMAL;
 			p->static_prio = NICE_TO_PRIO(0);
 			p->rt_priority = 0;
+			p->timer_slack_ns = p->default_timer_slack_ns;
 		} else if (PRIO_TO_NICE(p->static_prio) < 0)
 			p->static_prio = NICE_TO_PRIO(0);
 
