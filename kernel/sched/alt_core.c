@@ -5359,47 +5359,50 @@ static __always_inline int first_allowed_cpu(struct task_struct *p)
 	return nr_cpu_ids;
 }
 
+/*
+ * Only this CPU drains its ingress. With IRQs disabled the list is
+ * stable except for remote prepends. Take pi_lock outside rq->lock
+ * so select_fallback_rq() can install a replacement affinity.
+ */
+static void repair_local_affinity(void)
+{
+	struct llist_head *head = this_cpu_ptr(&preempt_list);
+	int cpu = smp_processor_id();
+	struct task_struct *p;
+
+	lockdep_assert_irqs_disabled();
+	llist_for_each_entry(p, READ_ONCE(head->first), pq_node) {
+		guard(raw_spinlock)(&p->pi_lock);
+
+		if (!is_migration_disabled(p) && !is_cpu_allowed(p, cpu))
+			select_fallback_rq(cpu, p);
+	}
+}
+
+static void repair_affinity_workfn(struct irq_work *work)
+{
+	if (llist_empty(this_cpu_ptr(&preempt_list)))
+		return;
+
+	repair_local_affinity();
+	/* The destination might have returned without a mask change. */
+	set_tsk_need_resched(current);
+	set_preempt_need_resched();
+}
+
+static DEFINE_PER_CPU(struct irq_work, repair_affinity_work) =
+	IRQ_WORK_INIT_HARD(repair_affinity_workfn);
+
+/* A displaced handoff is movable. Invalid local waiters are handled below. */
 static noinline void migrate_preempt_task(struct task_struct *p, const int cpu)
 {
+	struct rq *rq;
 	int kick_cpu, tick_cpu;
+
 	WARN_ON_ONCE(!task_on_rq_preempt(p));
 	WARN_ON_ONCE(READ_ONCE(p->__sched_prio) != -1);
 
-	if (is_migration_disabled(p)) {
-		int dest_cpu = task_cpu(p);
-
-		if (WARN_ON_ONCE(dest_cpu >= nr_cpu_ids || !cpu_online(dest_cpu)))
-			dest_cpu = cpu;
-		if (dest_cpu == cpu)
-			requeue_preempt_task(p, cpu);
-		else
-			move_preempt_task(p, dest_cpu);
-		return;
-	}
-
-	if (1 == p->nr_cpus_allowed) {
-		int dest_cpu;
-
-		if (preempt_task_can_run_on(p, cpu)) {
-			requeue_preempt_task(p, cpu);
-			return;
-		}
-
-		dest_cpu = first_allowed_cpu(p);
-		if (unlikely(dest_cpu >= nr_cpu_ids)) {
-			/* CPU teardown repairs the mask outside the rq lock. */
-			requeue_preempt_task(p, cpu);
-			return;
-		}
-
-		if (dest_cpu == cpu)
-			requeue_preempt_task(p, cpu);
-		else
-			move_preempt_task(p, dest_cpu);
-		return;
-	}
-
-	struct rq *rq = __wakeup_rq_trylock(p, task_sched_prio(p), cpu, &kick_cpu);
+	rq = __wakeup_rq_trylock(p, task_sched_prio(p), cpu, &kick_cpu);
 	if (rq && !preempt_handoff_ok(p, rq)) {
 		raw_spin_unlock(&rq->lock);
 		rq = NULL;
@@ -5421,6 +5424,38 @@ static noinline void migrate_preempt_task(struct task_struct *p, const int cpu)
 	else
 		kick_idle_for_queued(p, cpu);
 	update_queued_task_tick_dependency(tick_cpu);
+}
+
+static noinline void migrate_disallowed_task(struct task_struct *p, int cpu)
+{
+	int dest;
+
+	if (is_migration_disabled(p)) {
+		dest = task_cpu(p);
+		if (WARN_ON_ONCE(dest >= nr_cpu_ids || !cpu_online(dest)))
+			dest = cpu;
+		goto move;
+	}
+	if (p->nr_cpus_allowed > 1 && cpumask_intersects(p->cpus_ptr, cpu_active_mask)) {
+		migrate_preempt_task(p, cpu);
+		return;
+	}
+	dest = first_allowed_cpu(p);
+	if (unlikely(dest >= nr_cpu_ids)) {
+		/*
+		 * The last destination may have gone offline while @p was
+		 * on a different CPU's ingress. Its teardown won't see us.
+		 * Keep @p visible until the local repair.
+		 */
+		llist_add(&p->pq_node, this_cpu_ptr(&preempt_list));
+		irq_work_queue(this_cpu_ptr(&repair_affinity_work));
+		return;
+	}
+move:
+	if (dest == cpu)
+		requeue_preempt_task(p, cpu);
+	else
+		move_preempt_task(p, dest);
 }
 
 /* CPU deactivation invalidates the eligibility of every resident. */
@@ -5461,7 +5496,7 @@ static struct task_struct *drain_preempt_list(struct rq *rq)
 
 		p->pq_node.next = NULL;
 		if (!preempt_task_can_run_on(p, cpu)) {
-			migrate_preempt_task(p, cpu);
+			migrate_disallowed_task(p, cpu);
 		} else if (p->nr_cpus_allowed == 1 || is_migration_disabled(p)) {
 			local_enqueue(rq, p, prio);
 		} else if (prio < best_prio ||
@@ -7335,28 +7370,17 @@ static void balance_push_set(int cpu, bool on)
 
 /*
  * A runnable waiter restricted to the outgoing CPU never gets a normal
- * wakeup through select_fallback_rq(). Repair it here, with pi_lock taken
- * before any rq lock. Only this CPU drains its ingress, so disabling IRQs
- * keeps the nodes stable while remote producers may still prepend.
+ * wakeup through select_fallback_rq(). Repair it here before draining.
  */
 static bool hotplug_local_empty(struct rq *rq)
 {
-	struct llist_head *head = this_cpu_ptr(&preempt_list);
-	int cpu = cpu_of(rq);
-	struct task_struct *p;
-
 	if (rq_has_pinned_tasks(rq))
 		return false;
-	if (is_preempt_list_empty(cpu))
+	if (is_preempt_list_empty(cpu_of(rq)))
 		return true;
 
 	guard(irqsave)();
-	llist_for_each_entry(p, READ_ONCE(head->first), pq_node) {
-		guard(raw_spinlock)(&p->pi_lock);
-
-		if (!is_migration_disabled(p) && !is_cpu_allowed(p, cpu))
-			select_fallback_rq(cpu, p);
-	}
+	repair_local_affinity();
 	/* The next pick re-places the repaired tasks and wakes this waiter. */
 	return false;
 }
