@@ -88,7 +88,7 @@ void set_user_nice(struct task_struct *p, long nice)
 	 * the task might be in the middle of scheduling on another CPU.
 	 */
 #ifdef CONFIG_SCHED_ALT
-	guard(task_access_lock)(p);
+	CLASS(task_access_lock, access)(p);
 #else
 	guard(task_rq_lock)(p);
 #endif
@@ -104,6 +104,15 @@ void set_user_nice(struct task_struct *p, long nice)
 		return;
 	}
 
+#ifdef CONFIG_SCHED_ALT
+	/* A PI boost keeps the effective RT priority until the donor leaves. */
+	if (rt_task(p)) {
+		p->static_prio = NICE_TO_PRIO(nice);
+		p->normal_prio = normal_prio(p);
+		return;
+	}
+	__task_prepare_modify(p, access.rq, &access.rf);
+#endif
 	scoped_guard (sched_change, p, DEQUEUE_SAVE) {
 		p->static_prio = NICE_TO_PRIO(nice);
 #ifndef CONFIG_SCHED_ALT
@@ -649,17 +658,15 @@ recheck:
 	 * To be able to change p->policy safely, the appropriate
 	 * runqueue lock must be held.
 	 */
-#ifdef CONFIG_SCHED_ALT
-	rq = task_access_lock(p, &rf);
-#else
 	rq = task_rq_lock(p, &rf);
+#ifndef CONFIG_SCHED_ALT
 	update_rq_clock(rq);
 #endif /* !CONFIG_SCHED_ALT */
 
 	/*
 	 * Changing the policy of the stop threads its a very bad idea:
 	 */
-	if (p == rq->stop) {
+	if (p == READ_ONCE(rq->stop)) {
 		retval = -EINVAL;
 		goto unlock;
 	}
@@ -676,7 +683,7 @@ recheck:
 	 */
 	if (unlikely(policy == p->policy)) {
 #ifdef CONFIG_SCHED_ALT
-		if (!rt_policy(policy) && NICE_TO_PRIO(attr->sched_nice) != p->static_prio)
+		if (fair_policy(policy) && NICE_TO_PRIO(attr->sched_nice) != p->static_prio)
 #else
 		if (fair_policy(policy) &&
 		    (attr->sched_nice != task_nice(p) ||
@@ -744,7 +751,14 @@ change:
 		goto recheck;
 	}
 
-#ifndef CONFIG_SCHED_ALT
+#ifdef CONFIG_SCHED_ALT
+	/* ALT has no utilization clamps to apply independently of parameters. */
+	if (attr->sched_flags & SCHED_FLAG_KEEP_PARAMS) {
+		p->sched_reset_on_fork = reset_on_fork;
+		retval = 0;
+		goto unlock;
+	}
+#else
 	/*
 	 * If setscheduling to SCHED_DEADLINE (or changing the parameters
 	 * of a SCHED_DEADLINE task) we need to check if enough bandwidth
@@ -777,7 +791,20 @@ change:
 			queue_flags &= ~DEQUEUE_MOVE;
 	}
 
-#ifndef CONFIG_SCHED_ALT
+#ifdef CONFIG_SCHED_ALT
+	/*
+	 * FIFO and RR share a bucket at each effective RT priority. Keep
+	 * the waiter in place across policy changes and changes masked by
+	 * PI. Its bucket and pi_lock protect the parameters. Only an rq
+	 * owner can run sched_change or splice that rq's balance callbacks.
+	 */
+	if (rf.lock != &rq->lock && rt_prio(oldprio) && !(queue_flags & DEQUEUE_MOVE)) {
+		__setscheduler_params(p, attr);
+		retval = 0;
+		goto unlock;
+	}
+	rq = __task_prepare_modify(p, rq, &rf);
+#else
 	prev_class = p->sched_class;
 	next_class = __setscheduler_class(policy, newprio);
 

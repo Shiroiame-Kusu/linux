@@ -336,96 +336,37 @@ static inline void srq_enqueue_tail(struct sched_run_queue *srq, struct task_str
 /*
  * Context API
  */
+struct rq *__task_rq_lock(struct task_struct *p, struct rq_flags *rf);
+
+/*
+ * Upgrade an observation to a modification only once validation proves
+ * that a queue change is needed. Keep pi_lock across a producer retry.
+ */
+static inline struct rq *__task_prepare_modify(struct task_struct *p, struct rq *rq,
+					      struct rq_flags *rf)
+{
+	for (;;) {
+		if (rf->lock == &rq->lock)
+			return rq;
+
+		/* A producer can still be between publishing the rank and linking. */
+		if (SRQ_DEQUEUE_TASK((&grq), p, {
+			WRITE_ONCE(p->on_rq, TASK_ON_RQ_MIGRATING);
+		})) {
+			raw_spin_unlock(rf->lock);
+			raw_spin_lock(&rq->lock);
+			rf->lock = &rq->lock;
+			rf->queued = true;
+			return rq;
+		}
+		raw_spin_unlock(rf->lock);
+		rq = __task_rq_lock(p, rf);
+	}
+}
+
 static inline struct rq *__task_modify_lock(struct task_struct *p, struct rq_flags *rf)
 {
-	rf->lock = NULL;
-	rf->queued = false;
-
-	for (;;) {
-		if (TASK_ON_RQ_WAKING == p->on_rq) {
-			struct rq *rq = cpu_rq(p->wake_cpu);
-
-			raw_spin_lock(&rq->lock);
-			if (likely(TASK_ON_RQ_WAKING == p->on_rq && rq == task_rq(p))) {
-				rf->lock = &rq->lock;
-				return rq;
-			}
-			raw_spin_unlock(&rq->lock);
-		} else if (task_on_rq_preempt(p)) {
-			int wake_cpu = READ_ONCE(p->wake_cpu);
-			struct rq *rq = cpu_rq(wake_cpu);
-
-			raw_spin_lock(&rq->lock);
-			if (likely(task_on_rq_preempt(p) &&
-				   wake_cpu == READ_ONCE(p->wake_cpu) &&
-				   rq == task_rq(p))) {
-				rf->lock = &rq->lock;
-				return rq;
-			}
-			raw_spin_unlock(&rq->lock);
-		} else if (task_on_rq_queued(p)) {
-			int idx;
-			if (p->on_cpu) {
-				struct rq *rq = task_rq(p);
-
-				raw_spin_lock(&rq->lock);
-				if (likely(task_on_rq_queued(p) && p->on_cpu && rq == task_rq(p))) {
-					rf->lock = &rq->lock;
-					return rq;
-				}
-				raw_spin_unlock(&rq->lock);
-			} else if ((idx = READ_ONCE(p->__sched_prio)) != -1) {
-				struct sched_run_queue *srq = cpu_srq(0);
-				raw_spinlock_t *lock = &srq->bucket[idx].lock;
-
-				raw_spin_lock(lock);
-				if (task_on_rq_queued(p) && !p->on_cpu &&
-				    idx == READ_ONCE(p->__sched_prio)) {
-
-					if (!SRQ_DEQUEUE_TASK(srq, p, {
-							WRITE_ONCE(p->on_rq, TASK_ON_RQ_MIGRATING);
-						})) {
-						raw_spin_unlock(lock);
-						continue;
-					}
-
-					raw_spin_unlock(lock);
-
-					struct rq *rq = task_rq(p);
-					raw_spin_lock(&rq->lock);
-
-					rf->lock = &rq->lock;
-					rf->queued = true;
-					return rq;
-				}
-				raw_spin_unlock(lock);
-			} else {
-				struct rq *rq = task_rq(p);
-
-				raw_spin_lock(&rq->lock);
-				if (task_on_rq_queued(p) && !p->on_cpu &&
-				    READ_ONCE(p->__sched_prio) == -1 &&
-				    rq == task_rq(p)) {
-					rf->lock = &rq->lock;
-					return rq;
-				}
-				raw_spin_unlock(&rq->lock);
-			}
-		} else if (task_on_rq_migrating(p)) {
-			do {
-				cpu_relax();
-			} while (unlikely(task_on_rq_migrating(p)));
-		} else {
-			struct rq *rq = task_rq(p);
-
-			raw_spin_lock(&rq->lock);
-			if (likely(rq == task_rq(p))) {
-				rf->lock = &rq->lock;
-				return rq;
-			}
-			raw_spin_unlock(&rq->lock);
-		}
-	}
+	return __task_prepare_modify(p, __task_rq_lock(p, rf), rf);
 }
 
 static inline void __task_modify_unlock(struct task_struct *p, struct rq_flags *rf)
@@ -436,11 +377,8 @@ static inline void __task_modify_unlock(struct task_struct *p, struct rq_flags *
 		wakeup_modified_task(p);
 }
 
-static inline struct rq *task_access_lock(struct task_struct *p, struct rq_flags *rf)
-{
-	raw_spin_lock_irqsave(&p->pi_lock, rf->flags);
-	return __task_modify_lock(p, rf);
-}
+#define task_rq_lock(...) _task_rq_lock(__VA_ARGS__)
+extern struct rq *_task_rq_lock(struct task_struct *p, struct rq_flags *rf);
 
 static inline void task_access_unlock(struct task_struct *p, struct rq_flags *rf)
 {
@@ -448,21 +386,16 @@ static inline void task_access_unlock(struct task_struct *p, struct rq_flags *rf
 	raw_spin_unlock_irqrestore(&p->pi_lock, rf->flags);
 }
 
+/* Start as an observer. __task_prepare_modify() may upgrade this guard. */
 DEFINE_LOCK_GUARD_1(task_access_lock, struct task_struct,
-		    _T->rq = task_access_lock(_T->lock, &_T->rf),
+		    _T->rq = task_rq_lock(_T->lock, &_T->rf),
 		    task_access_unlock(_T->lock, &_T->rf),
 		    struct rq *rq; struct rq_flags rf)
-
-#define task_rq_lock(...) _task_rq_lock(__VA_ARGS__)
-extern struct rq *_task_rq_lock(struct task_struct *p, struct rq_flags *rf);
 
 static inline void
 task_rq_unlock(struct rq *rq, struct task_struct *p, struct rq_flags *rf)
 {
-	if (rf->lock)
-		raw_spin_unlock(rf->lock);
-	if (rf->queued)
-		wakeup_modified_task(p);
+	raw_spin_unlock(rf->lock);
 	raw_spin_unlock_irqrestore(&p->pi_lock, rf->flags);
 }
 

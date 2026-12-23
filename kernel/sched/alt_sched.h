@@ -62,7 +62,6 @@
 /* task_struct::on_rq states: */
 #define TASK_ON_RQ_QUEUED	1
 #define TASK_ON_RQ_MIGRATING	2
-#define TASK_ON_RQ_WAKING	11
 #define TASK_ON_RQ_PREEMPT	12
 
 static inline int task_on_rq_queued(struct task_struct *p)
@@ -283,7 +282,7 @@ struct rq {
 	atomic_t		nohz_flags;
 #endif /* CONFIG_NO_HZ_COMMON */
 
-	/* Scratch cpumask to be temporarily used under rq_lock */
+	/* Only the local CPU uses this scratch mask, with IRQs disabled. */
 	cpumask_var_t		scratch_mask;
 	/* Remote I/O completions update the blocking CPU's count. */
 	atomic_t		nr_iowait;

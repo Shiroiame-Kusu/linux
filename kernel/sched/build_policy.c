@@ -56,6 +56,9 @@
 
 #include "pelt.c"
 
+#ifdef CONFIG_SCHED_ALT
+# include "alt_core.h"
+#endif
 #include "cputime.c"
 #ifndef CONFIG_SCHED_ALT
 #include "deadline.c"

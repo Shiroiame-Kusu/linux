@@ -286,47 +286,17 @@ void __trace_set_current_state(int state_value)
 EXPORT_SYMBOL(__trace_set_current_state);
 
 /*
- * Serialization rules:
+ * Task ownership and serialization
  *
- * Lock order:
+ * Lock p->pi_lock before observing or modifying a task. A running task
+ * is protected by its own rq lock, a local waiter by its destination rq
+ * lock, and a global waiter by its bucket lock. The last CPU can change
+ * without pi_lock during a pick. Revalidate ownership after locking.
  *
- *   p->pi_lock
- *     rq->lock
- *       hrtimer_cpu_base->lock (hrtimer_start() for bandwidth controls)
- *
- *  rq1->lock
- *    rq2->lock  where: rq1 < rq2
- *
- * Regular state:
- *
- * Normal scheduling state is serialized by rq->lock. __schedule() takes the
- * local CPU's rq->lock, it optionally removes the task from the runqueue and
- * always looks at the local rq data structures to find the most eligible task
- * to run next.
- *
- * Task enqueue is also under rq->lock, possibly taken from another CPU.
- * A wakeup whose task is still being switched out on its CPU might use an IPI
- * to have that CPU finish the wakeup, instead of waiting for the switch [ see
- * ttwu_queue_wakelist() ]
- *
- * Task wakeup, specifically wakeups that involve migration, are horribly
- * complicated to avoid having to take two rq->locks.
- *
- * Special state:
- *
- * System-calls and anything external will use task_rq_lock() which acquires
- * both p->pi_lock and rq->lock. As a consequence the state they change is
- * stable while holding either lock:
- *
- *  - sched_setaffinity()/
- *    set_cpus_allowed_ptr():	p->cpus_ptr, p->nr_cpus_allowed
- *  - set_user_nice():		p->se.load, p->*prio
- *  - __sched_setscheduler():	p->sched_class, p->policy, p->*prio,
- *				p->se.load, p->rt_priority,
- *				p->dl.dl_{runtime, deadline, period, flags, bw, density}
- *  - sched_setnuma():		p->numa_preferred_nid
- *  - sched_move_task():        p->sched_task_group
- *  - uclamp_update_active()	p->uclamp*
+ * Pickers lock their own rq before the bucket. A modifier detaches a
+ * global task and drops the bucket before acquiring an rq lock. Placement
+ * under another rq lock uses trylock and a deferred kick on contention.
+ * Wakeups still switching out can finish on the old CPU's wake list.
  *
  * p->state <- TASK_*:
  *
@@ -336,7 +306,7 @@ EXPORT_SYMBOL(__trace_set_current_state);
  *   concurrent self.
  *
  * p->on_rq <- { 0, 1 = TASK_ON_RQ_QUEUED, 2 = TASK_ON_RQ_MIGRATING,
- *	       11 = TASK_ON_RQ_WAKING, 12 = TASK_ON_RQ_PREEMPT }:
+ *	       12 = TASK_ON_RQ_PREEMPT }:
  *
  *   PREEMPT belongs to cpu_rq(p->wake_cpu). A task may be in ingress,
  *   on the pinned FIFO, or held by the picker under that rq lock.
@@ -357,211 +327,68 @@ EXPORT_SYMBOL(__trace_set_current_state);
  *   [ The astute reader will observe that it is possible for two tasks on one
  *     CPU to have ->on_cpu = 1 at the same time. ]
  *
- * task_cpu(p): is changed by set_task_cpu(), the rules are:
- *
- *  - Don't call set_task_cpu() on a blocked task:
- *
- *    We don't care what CPU we're not running on, this simplifies hotplug,
- *    the CPU assignment of blocked tasks isn't required to be valid.
- *
- *  - for try_to_wake_up(), called under p->pi_lock:
- *
- *    This allows try_to_wake_up() to only take one rq->lock, see its comment.
- *
- *  - for migration called under rq->lock:
- *    [ see task_on_rq_migrating() in task_rq_lock() ]
- *
- *    o move_queued_task()
- *    o detach_task()
- *
- *  - for migration called under double_rq_lock():
- *
- *    o __migrate_swap_task()
- *    o push_rt_task() / pull_rt_task()
- *    o push_dl_task() / pull_dl_task()
- *    o dl_task_offline_migration()
- *
+ * task_cpu(p) records the last CPU until placement. A GRQ picker
+ * publishes the new CPU before dropping the bucket membership token.
  */
 
-/*
- * Context: p->pi_lock
- */
+/* A lock-free producer may have published the rank but not linked yet. */
+static inline bool srq_owns_task(struct task_struct *p, int idx)
+{
+	/* Acquire the task state published before the rank by srq_enqueue_tail(). */
+	return smp_load_acquire(&p->__sched_prio) == idx && task_on_rq_queued(p);
+}
 
 /*
- * __task_rq_lock - lock the rq @p resides on.
+ * Observe a task without changing its place in either queue. pi_lock
+ * excludes wakeups and modifiers, but not picks. For global waiters the
+ * bucket is the owner and task_rq() is only the last CPU they ran on.
+ * Keep the actual lock in rf even when returning the last runqueue.
  */
-static inline struct rq *__task_rq_lock(struct task_struct *p, struct rq_flags *rf)
+struct rq *__task_rq_lock(struct task_struct *p, struct rq_flags *rf)
 {
 	lockdep_assert_held(&p->pi_lock);
-	rf->lock = NULL;
 	rf->queued = false;
 
 	for (;;) {
-		if (TASK_ON_RQ_WAKING == p->on_rq) {
-			struct rq *rq = cpu_rq(p->wake_cpu);
-
-			raw_spin_lock(&rq->lock);
-			if (likely(TASK_ON_RQ_WAKING == p->on_rq && rq == task_rq(p))) {
-				rf->lock = &rq->lock;
-				return rq;
-			}
-			raw_spin_unlock(&rq->lock);
-		} else if (task_on_rq_preempt(p)) {
-			int wake_cpu = READ_ONCE(p->wake_cpu);
-			struct rq *rq = cpu_rq(wake_cpu);
-
-			raw_spin_lock(&rq->lock);
-			if (likely(task_on_rq_preempt(p) &&
-				   wake_cpu == READ_ONCE(p->wake_cpu) &&
-				   rq == task_rq(p))) {
-				rf->lock = &rq->lock;
-				return rq;
-			}
-			raw_spin_unlock(&rq->lock);
-		} else if (task_on_rq_queued(p)) {
-			if (p->on_cpu) {
-				struct rq *rq = task_rq(p);
-
-				raw_spin_lock(&rq->lock);
-				if (likely(p->on_cpu && rq == task_rq(p))) {
-					rf->lock = &rq->lock;
-					return rq;
-				}
-				raw_spin_unlock(&rq->lock);
-			} else if (READ_ONCE(p->__sched_prio) == -1) {
-				struct rq *rq = task_rq(p);
-
-				raw_spin_lock(&rq->lock);
-				if (task_on_rq_queued(p) && !p->on_cpu &&
-				    READ_ONCE(p->__sched_prio) == -1 &&
-				    rq == task_rq(p)) {
-					rf->lock = &rq->lock;
-					return rq;
-				}
-				raw_spin_unlock(&rq->lock);
-			} else {
-				int idx = READ_ONCE(p->__sched_prio);
-				struct sched_run_queue *srq = cpu_srq(0);
-				raw_spinlock_t *lock;
-
-				if (idx < 0)
-					continue;
-
-				lock = &srq->bucket[idx].lock;
-				raw_spin_lock(lock);
-				if (task_on_rq_queued(p) && !p->on_cpu &&
-				    idx == READ_ONCE(p->__sched_prio)) {
-					rf->lock = lock;
-					return task_rq(p);
-				}
-				raw_spin_unlock(lock);
-			}
-		} else if (task_on_rq_migrating(p)) {
-			do {
-				cpu_relax();
-			} while (unlikely(task_on_rq_migrating(p)));
-		} else {
-			return NULL;
-		}
-	}
-}
-
-static inline void __task_rq_unlock(struct task_struct *p, struct rq_flags *rf)
-{
-	if (NULL != rf->lock)
-		raw_spin_unlock(rf->lock);
-	if (rf->queued)
-		wakeup_modified_task(p);
-}
-
-/*
- * task_rq_lock - lock p->pi_lock and lock the rq @p resides on.
- */
-struct rq *_task_rq_lock(struct task_struct *p, struct rq_flags *rf)
-{
-	struct rq *rq;
-
-	for (;;) {
-		raw_spin_lock_irqsave(&p->pi_lock, rf->flags);
-		rf->lock = NULL;
-		rf->queued = false;
-
-		if (task_on_rq_preempt(p)) {
-			int wake_cpu = READ_ONCE(p->wake_cpu);
-
-			rq = cpu_rq(wake_cpu);
-			raw_spin_lock(&rq->lock);
-			if (likely(task_on_rq_preempt(p) &&
-				   wake_cpu == READ_ONCE(p->wake_cpu) &&
-				   rq == task_rq(p))) {
-				rf->lock = &rq->lock;
-				return rq;
-			}
-			raw_spin_unlock(&rq->lock);
-			raw_spin_unlock_irqrestore(&p->pi_lock, rf->flags);
-			continue;
-		}
-
 		int idx = READ_ONCE(p->__sched_prio);
+		struct rq *rq;
+		int state;
 
-		if (task_on_rq_queued(p) && !p->on_cpu && idx != -1) {
-			struct sched_run_queue *srq = cpu_srq(0);
-			raw_spinlock_t *lock = &srq->bucket[idx].lock;
+		if (idx >= 0) {
+			raw_spinlock_t *lock = &grq.bucket[idx].lock;
 
 			raw_spin_lock(lock);
-			if (task_on_rq_queued(p) && !p->on_cpu &&
-			    idx == READ_ONCE(p->__sched_prio)) {
-				if (!SRQ_DEQUEUE_TASK(srq, p, {
-						WRITE_ONCE(p->on_rq, TASK_ON_RQ_MIGRATING);
-					})) {
-					raw_spin_unlock(lock);
-					raw_spin_unlock_irqrestore(&p->pi_lock, rf->flags);
-					continue;
-				}
-
-				raw_spin_unlock(lock);
-				rq = task_rq(p);
-				raw_spin_lock(&rq->lock);
-
-				rf->lock = &rq->lock;
-				rf->queued = true;
-				return rq;
+			if (srq_owns_task(p, idx)) {
+				rf->lock = lock;
+				return task_rq(p);
 			}
 			raw_spin_unlock(lock);
-			raw_spin_unlock_irqrestore(&p->pi_lock, rf->flags);
 			continue;
 		}
 
 		rq = task_rq(p);
 		raw_spin_lock(&rq->lock);
-		/*
-		 *	move_queued_task()		task_rq_lock()
-		 *
-		 *	ACQUIRE (rq->lock)
-		 *	[S] ->on_rq = MIGRATING		[L] rq = task_rq()
-		 *	WMB (__set_task_cpu())		ACQUIRE (rq->lock);
-		 *	[S] ->cpu = new_cpu		[L] task_rq()
-		 *					[L] ->on_rq
-		 *	RELEASE (rq->lock)
-		 *
-		 * If we observe the old CPU in task_rq_lock(), the acquire of
-		 * the old rq->lock will fully serialize against the stores.
-		 *
-		 * If we observe the new CPU in task_rq_lock(), the address
-		 * dependency headed by '[L] rq = task_rq()' and the acquire
-		 * will pair with the WMB to ensure we then also see migrating.
-		 */
-		if (likely(rq == task_rq(p) && !task_on_rq_migrating(p) &&
-			   !task_on_rq_preempt(p))) {
+		/* A zero can also come from block_task() on a different CPU. */
+		state = smp_load_acquire(&p->on_rq);
+		if (rq == task_rq(p) &&
+		    (!state || (state == TASK_ON_RQ_QUEUED && task_current(rq, p)) ||
+		     (state == TASK_ON_RQ_PREEMPT && READ_ONCE(p->wake_cpu) == cpu_of(rq)))) {
 			rf->lock = &rq->lock;
 			return rq;
 		}
 		raw_spin_unlock(&rq->lock);
-		raw_spin_unlock_irqrestore(&p->pi_lock, rf->flags);
-
-		while (unlikely(task_on_rq_migrating(p)))
-			cpu_relax();
 	}
+}
+
+static inline void __task_rq_unlock(struct task_struct *p, struct rq_flags *rf)
+{
+	raw_spin_unlock(rf->lock);
+}
+
+struct rq *_task_rq_lock(struct task_struct *p, struct rq_flags *rf)
+{
+	raw_spin_lock_irqsave(&p->pi_lock, rf->flags);
+	return __task_rq_lock(p, rf);
 }
 
 static inline void rq_lock_irqsave(struct rq *rq, struct rq_flags *rf)
@@ -1752,8 +1579,7 @@ static inline void set_task_cpu(struct task_struct *p, unsigned int new_cpu)
 	 */
 	WARN_ON_ONCE(state != TASK_RUNNING && !task_on_rq_queued(p) &&
 		     !task_on_rq_preempt(p) &&
-		     !task_on_rq_migrating(p) &&
-		     TASK_ON_RQ_WAKING != p->on_rq);
+		     !task_on_rq_migrating(p));
 
 	/*
 	 * Clearly, migrating tasks to offline CPUs is a fairly daft thing.
@@ -2757,6 +2583,7 @@ valid_mask:
 		return affine_move_task(rq, p, rf);
 	}
 
+	rq = __task_prepare_modify(p, rq, rf);
 	do_set_cpus_allowed(p, ctx);
 
 	return affine_move_task(rq, p, rf);
@@ -2782,11 +2609,11 @@ int __set_cpus_allowed_ptr(struct task_struct *p,
 	struct rq *rq;
 	struct rq_flags rf;
 
-	raw_spin_lock_irqsave(&p->pi_lock, rf.flags);
-	rq = __task_modify_lock(p, &rf);
+	rq = task_rq_lock(p, &rf);
+	/* A GRQ observer holds a bucket, not the last CPU's rq lock. */
 	if (p->user_cpus_ptr && !(ctx->flags & SCA_USER) &&
-	    cpumask_and(rq->scratch_mask, ctx->new_mask, p->user_cpus_ptr))
-		ctx->new_mask = rq->scratch_mask;
+	    cpumask_and(this_rq()->scratch_mask, ctx->new_mask, p->user_cpus_ptr))
+		ctx->new_mask = this_rq()->scratch_mask;
 
 	return __set_cpus_allowed_ptr_locked(p, ctx, rq, &rf);
 }
@@ -2823,8 +2650,7 @@ static int restrict_cpus_allowed_ptr(struct task_struct *p,
 	struct rq_flags rf;
 	int err;
 
-	raw_spin_lock_irqsave(&p->pi_lock, rf.flags);
-	rq = __task_modify_lock(p, &rf);
+	rq = task_rq_lock(p, &rf);
 
 	if (!cpumask_and(new_mask, task_user_cpus(p), subset_mask)) {
 		err = -EINVAL;
@@ -3052,7 +2878,7 @@ static int ttwu_runnable(struct task_struct *p, int wake_flags)
 	int ret = 0;
 
 	for (;;) {
-		int idx;
+		int idx, on_rq;
 
 		if (task_on_rq_preempt(p)) {
 			int wake_cpu = READ_ONCE(p->wake_cpu);
@@ -3077,8 +2903,7 @@ static int ttwu_runnable(struct task_struct *p, int wake_flags)
 			raw_spinlock_t *lock = &cpu_srq(0)->bucket[idx].lock;
 
 			raw_spin_lock(lock);
-			if (likely(task_on_rq_queued(p) && !p->on_cpu &&
-				   idx == READ_ONCE(p->__sched_prio))) {
+			if (likely(srq_owns_task(p, idx) && !p->on_cpu)) {
 				/*
 				 * Already queued for the CPUs that may run it,
 				 * whose post-enqueue kick was made; nothing to
@@ -3096,43 +2921,25 @@ static int ttwu_runnable(struct task_struct *p, int wake_flags)
 		raw_spin_lock(&rq->lock);
 		if (unlikely(rq != task_rq(p))) {
 			/*
-			 * task_cpu(p) changed in the read->lock window: a
-			 * concurrent lock-free pick/preempt (pick_next_task()'s
-			 * SRQ dequeue, drain_preempt_list(), preempt_on_rq_locked())
-			 * re-homed @p while p->on_rq stayed != 0 -- set_task_cpu()
-			 * does not pass through on_rq==0/MIGRATING. We locked the
-			 * stale rq, which does NOT serialize against the
-			 * block_task() now running under @p's real rq->lock. If we
-			 * proceeded, ttwu_do_wakeup()'s __state=RUNNING would race
-			 * that block_task()'s on_rq=0 and strand @p
-			 * (RUNNING && on_rq==0). Re-read task_rq(p) and retry; this
-			 * is the __task_rq_lock() invariant the preempt branch
-			 * above and __task_modify_lock() already enforce.
+			 * Placement raced with acquisition of the old lock.
+			 * Retry from the queue indicators.
 			 */
 			raw_spin_unlock(&rq->lock);
 			continue;
 		}
-		if (task_on_rq_preempt(p)) {
-			raw_spin_unlock(&rq->lock);
-			continue;
-		} else if (task_on_rq_queued(p)) {
-			if (!task_on_cpu(p)) {
-				/*
-				 * Entered the grq while we waited for this lock
-				 * (finish_task() re-places a preempted task under
-				 * it): that bucket's lock is the one to hold.
-				 */
-				if (READ_ONCE(p->__sched_prio) >= 0) {
-					raw_spin_unlock(&rq->lock);
-					continue;
-				}
-				/*
-				 * When on_rq && !on_cpu the task is preempted, see if
-				 * it should preempt the task that is current now.
-				 */
-				if (task_sched_prio(p) < READ_ONCE(cpu_prio(cpu_of(rq)))) {
-					resched_curr(rq);
-				}
+		/*
+		 * A task can enter the GRQ while we wait for this lock and
+		 * be picked elsewhere after the task_rq() check above. Only
+		 * rq->curr is protected here for the entire wakeup. Retry
+		 * other runnable tasks through their current queue owner.
+		 * Sample on_rq once so a change between runnable states
+		 * cannot look like a dequeue.
+		 */
+		on_rq = READ_ONCE(p->on_rq);
+		if (on_rq) {
+			if (on_rq != TASK_ON_RQ_QUEUED || !task_current(rq, p)) {
+				raw_spin_unlock(&rq->lock);
+				continue;
 			}
 			ttwu_do_wakeup(p);
 			ret = 1;
@@ -3584,20 +3391,14 @@ int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 		 * to ensure we observe the correct CPU on which the task is currently
 		 * scheduling.
 		 */
-		if (smp_load_acquire(&p->on_cpu) &&
-		    ttwu_queue_wakelist(p, task_cpu(p), wake_flags))
-			break;
+		/* Acquire the completed switch even when no polling is needed. */
+		if (smp_load_acquire(&p->on_cpu)) {
+			if (ttwu_queue_wakelist(p, task_cpu(p), wake_flags))
+				break;
 
-		/*
-		 * If the owning (remote) CPU is still in the middle of schedule() with
-		 * this task as prev, wait until it's done referencing the task.
-		 *
-		 * Pairs with the smp_store_release() in finish_task().
-		 *
-		 * This ensures that tasks getting woken will be fully ordered against
-		 * their previous state and preserve Program Order.
-		 */
-		smp_cond_load_acquire(&p->on_cpu, !VAL);
+			/* Pair with finish_task() if switch-out is still in progress. */
+			smp_cond_load_acquire(&p->on_cpu, !VAL);
+		}
 
 		ttwu_do_activate(p, wake_flags);
 	}
@@ -4848,6 +4649,18 @@ unsigned long long task_sched_runtime(struct task_struct *p)
 	struct rq_flags rf;
 	u64 ns;
 
+	if (p == current) {
+		/* IRQs off pin current here, so its pi_lock is redundant. */
+		guard(irqsave)();
+		rq = this_rq();
+		guard(raw_spinlock)(&rq->lock);
+		if (likely(task_current(rq, p) && task_on_rq_queued(p))) {
+			update_rq_clock(rq);
+			update_curr(rq, p);
+		}
+		return tsk_seruntime(p);
+	}
+
 #ifdef CONFIG_64BIT
 	/*
 	 * 64-bit doesn't need locks to atomically read a 64-bit value.
@@ -4860,27 +4673,21 @@ unsigned long long task_sched_runtime(struct task_struct *p)
 	 * If we see ->on_cpu without ->on_rq, the task is leaving, and has
 	 * been accounted, so we're correct here as well.
 	 */
-	if (!p->on_cpu || (!task_on_rq_queued(p) && !task_on_rq_preempt(p)))
-		return tsk_seruntime(p);
+	if (!READ_ONCE(p->on_cpu) || (!task_on_rq_queued(p) && !task_on_rq_preempt(p)))
+		return READ_ONCE(tsk_seruntime(p));
 #endif
 
-	raw_spin_lock_irqsave(&p->pi_lock, rf.flags);
-	rq = task_rq(p);
+	rq = task_rq_lock(p, &rf);
 	/*
-	 * Must be ->curr _and_ ->on_rq.  If dequeued, we would
-	 * project cycles that may never be accounted to this
-	 * thread, breaking clock_gettime().
+	 * A GRQ waiter is locked by its bucket, not by its previous rq.
+	 * A task leaving the CPU has already had its last interval charged.
 	 */
-	if (p == rq->curr && task_on_rq_queued(p)) {
-		raw_spin_lock(&rq->lock);
-		if (likely(p == rq->curr && task_on_rq_queued(p) && task_rq(p) == rq)) {
-			update_rq_clock(rq);
-			update_curr(rq, p);
-		}
-		raw_spin_unlock(&rq->lock);
+	if (rf.lock == &rq->lock && task_current(rq, p) && task_on_rq_queued(p)) {
+		update_rq_clock(rq);
+		update_curr(rq, p);
 	}
 	ns = tsk_seruntime(p);
-	raw_spin_unlock_irqrestore(&p->pi_lock, rf.flags);
+	task_rq_unlock(rq, p, &rf);
 
 	return ns;
 }
@@ -6058,8 +5865,7 @@ int yield_to_task(struct task_struct *p)
 			goto out;
 
 		raw_spin_lock(&srq->bucket[idx].lock);
-		handoff = task_on_rq_queued(p) && !p->on_cpu &&
-			  idx == READ_ONCE(p->__sched_prio) &&
+		handoff = srq_owns_task(p, idx) && !p->on_cpu &&
 			  SRQ_DEQUEUE_TASK(srq, p, {
 				WRITE_ONCE(p->on_rq, TASK_ON_RQ_MIGRATING);
 			  });
@@ -6748,8 +6554,15 @@ void rt_mutex_setprio(struct task_struct *p, struct task_struct *pi_task)
 	/*
 	 * If nothing changed; bail early.
 	 */
-	if (p->pi_top_task == pi_task && prio == p->prio)
+	if (prio == p->prio) {
+		if (p->pi_top_task != pi_task) {
+			/* Changing only the donor must preserve the waiter's turn. */
+			__task_rq_lock(p, &rf);
+			p->pi_top_task = pi_task;
+			__task_rq_unlock(p, &rf);
+		}
 		return;
+	}
 
 	rq = __task_modify_lock(p, &rf);
 	/*
@@ -6763,12 +6576,6 @@ void rt_mutex_setprio(struct task_struct *p, struct task_struct *pi_task)
 	 * points to a blocked task -- which guarantees the task is present.
 	 */
 	p->pi_top_task = pi_task;
-
-	/*
-	 * For FIFO/RR we only need to set prio, if that matches we're done.
-	 */
-	if (prio == p->prio)
-		goto out_unlock;
 
 	if (unlikely(p == rq->idle)) {
 		WARN_ON(p != rq->curr);
@@ -8526,12 +8333,12 @@ static inline void mm_cid_transit_to_cpu(struct task_struct *t, struct mm_cid_pc
 
 static void mm_cid_fixup_task_to_cpu(struct task_struct *t, struct mm_struct *mm)
 {
-	/* Remote access to mm::mm_cid::pcpu requires rq_lock */
-	guard(task_rq_lock)(t);
+	CLASS(task_rq_lock, owner)(t);
+
 	if (cid_on_task(t->mm_cid.cid)) {
-		/* If running on the CPU, put the CID in transit mode, otherwise drop it */
-		if (task_rq(t)->curr == t)
-			mm_cid_transit_to_cpu(t, per_cpu_ptr(mm->mm_cid.pcpu, task_cpu(t)));
+		/* Only a running owner needs a per-CPU handover under its rq lock. */
+		if (owner.rf.lock == &owner.rq->lock && task_current(owner.rq, t))
+			mm_cid_transit_to_cpu(t, per_cpu_ptr(mm->mm_cid.pcpu, cpu_of(owner.rq)));
 		else
 			mm_unset_cid_on_task(t);
 	}
