@@ -2664,6 +2664,24 @@ static __always_inline bool preempt_handoff_ok(struct task_struct *p, struct rq 
 }
 
 /*
+ * WF_SYNC is a locality hint from a waker that is about to sleep. It may hand
+ * an equal-rank wakee to the waker's CPU, but never a lower-rank one; priority
+ * ordering still wins. WF_CURRENT_CPU keeps its stricter outrank requirement.
+ */
+static __always_inline bool sync_wakeup_handoff_ok(struct task_struct *p, struct rq *rq,
+						   int wake_flags)
+{
+	const int cpu = cpu_of(rq);
+	int prio = task_sched_prio(p);
+
+	if (!is_cpu_allowed(p, cpu))
+		return false;
+	if (prio < READ_ONCE(cpu_prio(cpu)))
+		return true;
+	return (wake_flags & WF_SYNC) && prio == READ_ONCE(cpu_prio(cpu));
+}
+
+/*
  * Trace the runnable task before another CPU can pick it. A direct wake
  * already owns its destination lock. A GRQ wake has no final CPU yet.
  */
@@ -3255,12 +3273,17 @@ static inline void ttwu_do_activate(struct task_struct *p, int wake_flags)
 	sched_info_wakeup(p, p->in_iowait ? local_clock() : now);
 
 	rq = NULL;
-	if (unlikely(wake_flags & WF_CURRENT_CPU) && is_cpu_allowed(p, smp_processor_id())) {
+	if (unlikely(wake_flags & (WF_CURRENT_CPU | WF_SYNC)) &&
+	    is_cpu_allowed(p, smp_processor_id())) {
 		rq = this_rq();
 		raw_spin_lock(&rq->lock);
-		/* An unbound waiter cannot rely on a FIFO waker ever yielding. */
+		/*
+		 * WF_SYNC only prefers the waker's warm CPU; if the wakee is
+		 * lower rank than the waker, fall back to normal placement so
+		 * priority ordering is untouched.
+		 */
 		if (p->nr_cpus_allowed > 1 && !is_migration_disabled(p) &&
-		    !preempt_handoff_ok(p, rq)) {
+		    !sync_wakeup_handoff_ok(p, rq, wake_flags)) {
 			raw_spin_unlock(&rq->lock);
 			rq = NULL;
 		}
@@ -3481,7 +3504,7 @@ static bool ttwu_queue_wakelist(struct task_struct *p, int cpu, int wake_flags)
 {
 	const int mode = READ_ONCE(sysctl_sched_ttwu_queue);
 
-	if (!mode || (wake_flags & WF_CURRENT_CPU) || !cpu_active(cpu))
+	if (!mode || (wake_flags & (WF_CURRENT_CPU | WF_SYNC)) || !cpu_active(cpu))
 		return false;
 
 	if (mode == 1 && READ_ONCE(cpu_prio(cpu)) != IDLE_TASK_SCHED_PRIO)
