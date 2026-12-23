@@ -1279,7 +1279,13 @@ static inline bool hrtick_needs_rearm(struct hrtimer *timer, ktime_t expires)
 		abs(expires - hrtimer_get_expires(timer)) > 5000;
 }
 
-/* Both fork and schedule exit hold this CPU's rq lock with IRQs off. */
+static inline bool hrtick_can_start(struct rq *rq, struct task_struct *p)
+{
+	return p->time_slice < (s64)TICK_NSEC && task_timesliced(p) &&
+	       !test_tsk_need_resched(p) && hrtick_enabled(rq);
+}
+
+/* Callers hold this CPU's rq lock with IRQs off. */
 static inline void hrtick_start(struct rq *rq, s64 delay)
 {
 	struct hrtimer *timer = &rq->hrtick_timer;
@@ -4112,9 +4118,7 @@ int sched_cgroup_fork(struct task_struct *p, struct kernel_clone_args *kargs)
 		} else {
 			parent->time_slice -= p->time_slice;
 #ifdef CONFIG_SCHED_HRTICK
-			if (parent->time_slice < (s64)TICK_NSEC &&
-			    task_timesliced(parent) && !test_tsk_need_resched(parent) &&
-			    hrtick_enabled(rq))
+			if (hrtick_can_start(rq, parent))
 				hrtick_start(rq, parent->time_slice);
 			else if (unlikely(parent->policy == SCHED_RR))
 				hrtick_rr_publish(rq);
@@ -5181,8 +5185,20 @@ static inline void scheduler_task_tick(struct rq *rq)
 	 * rescheduled -- unless their slice lets nobody in, in which case a
 	 * reschedule would only renew it.
 	 */
-	if (p->time_slice >= RESCHED_NS)
+	if (p->time_slice >= RESCHED_NS) {
+#ifdef CONFIG_SCHED_HRTICK
+		/*
+		 * A slice longer than a tick can now expire before the next
+		 * tick. A local peer depends on this CPU for its turn. A
+		 * shared waiter could arm a timer on every eligible CPU.
+		 */
+		if (rq->local.nr && rq == this_rq() &&
+		    rq->local.best <= task_sched_prio(p) &&
+		    !hrtimer_is_queued(&rq->hrtick_timer) && hrtick_can_start(rq, p))
+			hrtick_start(rq, p->time_slice);
+#endif
 		return;
+	}
 	if (!task_timesliced(p)) {
 		p->time_slice = sysctl_sched_base_slice;
 		/* A peer can leave a tickless FIFO's queue remotely. */
