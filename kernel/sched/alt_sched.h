@@ -230,10 +230,6 @@ struct rq {
 	u32 load_block;	/* Busy nanoseconds in the current block */
 	u64 load_stamp;
 
-	/* calc_load related fields */
-	unsigned long calc_load_update;
-	long calc_load_active;
-
 	/* Ensure that all clocks are in the same cache line */
 	u64			clock ____cacheline_aligned;
 	u64			clock_task;

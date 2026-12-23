@@ -4431,8 +4431,10 @@ context_switch(struct rq *rq, struct task_struct *prev,
  * externally visible scheduler statistics: current number of runnable
  * threads, total number of context switches performed since bootup.
  */
-DEFINE_PER_CPU(int, grq_nr_queued);
 DEFINE_PER_CPU(int, grq_nr_uninterruptible);
+
+#if defined(ALT_SCHED_DEBUG) && defined(CONFIG_DEBUG_FS)
+DEFINE_PER_CPU(int, grq_nr_queued);
 
 /*
  * Exact grq length, for the debugfs snapshot.
@@ -4449,6 +4451,8 @@ static unsigned int grq_nr_queued_sum(void)
 
 	return max(sum, 0);
 }
+
+#endif
 
 /*
  * Tasks in uninterruptible sleep, for the load average. Counted like
@@ -5070,7 +5074,7 @@ static inline void schedule_debug(struct task_struct *prev, bool preempt)
 	schedstat_inc(this_rq()->sched_count);
 }
 
-#ifdef ALT_SCHED_DEBUG
+#if defined(ALT_SCHED_DEBUG) && defined(CONFIG_DEBUG_FS)
 /*
  * Scheduler state dump, root-only at /sys/kernel/debug/sched/alt_state.
  *
@@ -5602,9 +5606,9 @@ static struct task_struct *pick_grq(struct rq *rq, int first, int limit, bool ro
 		if (migrated)
 			srq_pick_set_cpu(p, cpu);
 		WRITE_ONCE(p->__sched_prio, -1);
-		this_cpu_dec(grq_nr_queued);
 		srq_bucket_bit_update(srq, idx);
 		raw_spin_unlock(lock);
+		srq_count_dequeue();
 		if (migrated)
 			srq_pick_migrated(p);
 		return p;
@@ -7526,16 +7530,8 @@ int sched_cpu_deactivate(unsigned int cpu)
 	return 0;
 }
 
-static void sched_rq_cpu_starting(unsigned int cpu)
-{
-	struct rq *rq = cpu_rq(cpu);
-
-	rq->calc_load_update = calc_load_update;
-}
-
 int sched_cpu_starting(unsigned int cpu)
 {
-	sched_rq_cpu_starting(cpu);
 	sched_tick_start(cpu);
 	return 0;
 }
@@ -7688,8 +7684,6 @@ void __init sched_init(void)
 
 		raw_spin_lock_init(&rq->lock);
 		atomic_set(&rq->nr_iowait, 0);
-		rq->calc_load_active = 0;
-		rq->calc_load_update = jiffies + LOAD_FREQ;
 		rq->online = false;
 		rq->cpu = i;
 

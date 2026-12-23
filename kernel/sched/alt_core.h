@@ -171,6 +171,20 @@ bool srq_bucket_empty(struct sched_run_queue *srq, const int idx)
 
 extern void srq_kick_idle_cpu(void);
 
+static inline void srq_count_enqueue(void)
+{
+#if defined(ALT_SCHED_DEBUG) && defined(CONFIG_DEBUG_FS)
+	this_cpu_inc(grq_nr_queued);
+#endif
+}
+
+static inline void srq_count_dequeue(void)
+{
+#if defined(ALT_SCHED_DEBUG) && defined(CONFIG_DEBUG_FS)
+	this_cpu_dec(grq_nr_queued);
+#endif
+}
+
 /*
  * Retire @idx's bitmap bit once its bucket has drained. Only the arrivals
  * stack can gain an entry behind our back -- srq_enqueue_tail()'s llist_add()
@@ -309,7 +323,7 @@ struct task_struct *srq_bucket_refill(struct sched_run_queue *srq, const int idx
 		WARN_ONCE(task_sched_prio(p) != idx, "sched: srq en/dequeue bug.\n");	\
 		__modify_body__								\
 		WRITE_ONCE(p->__sched_prio, -1);					\
-		this_cpu_dec(grq_nr_queued);						\
+		srq_count_dequeue();							\
 		srq_bucket_bit_update(srq, idx);					\
 	}										\
 	__found;									\
@@ -330,7 +344,7 @@ static inline void srq_enqueue_tail(struct sched_run_queue *srq, struct task_str
 	smp_store_release(&p->__sched_prio, rank);
 	llist_add(&p->pq_node, &srq->arrivals[rank].head);
 	srq_bucket_bit_announce(srq, rank);
-	this_cpu_inc(grq_nr_queued);
+	srq_count_enqueue();
 }
 
 /*
