@@ -1558,20 +1558,6 @@ static inline void hrtick_schedule_exit(struct rq *rq)
 }
 #endif	/* !CONFIG_SCHED_HRTICK */
 
-/*
- * activate_task - enqueue a task to the schedule runqueue @srq.
- */
-static inline void activate_task(struct task_struct *p, struct sched_run_queue *srq)
-{
-	SRQ_ENQUEUE_TASK(srq, p,
-			 {
-				WRITE_ONCE(p->on_rq, TASK_ON_RQ_QUEUED);
-				ASSERT_EXCLUSIVE_WRITER(p->on_rq);
-
-				WRITE_ONCE(p->__state, TASK_RUNNING);
-			});
-}
-
 static inline bool is_cpu_allowed(struct task_struct *p, int cpu);
 static inline struct rq *wakeup_rq_trylock(struct task_struct *p, int *kick_cpu);
 static noinline void kick_preempt_cpu(const int cpu);
@@ -1858,7 +1844,7 @@ static inline bool is_cpu_allowed(struct task_struct *p, int cpu)
 }
 
 /*
- * is_cpu_allowed() for a grq task, see pq_any_cpu at SRQ_ENQUEUE_TASK(): one
+ * is_cpu_allowed() for a grq task, see pq_any_cpu at srq_enqueue_tail(): one
  * allowed on every CPU is allowed on any active one, for user tasks and
  * unbound kthreads alike, without reading its affinity -- another remote
  * cache line, read under the bucket lock.
@@ -2380,26 +2366,6 @@ static void preempt_list_add_locked(struct task_struct *p, struct rq *rq)
 		update_sched_cpu_prio(cpu, prio);
 }
 
-static __always_inline void preempt_on_rq_locked(struct task_struct *p, struct rq *rq)
-{
-	int cpu = cpu_of(rq);
-
-	if (task_on_rq_preempt(p)) {
-		int wake_cpu = READ_ONCE(p->wake_cpu);
-
-		WARN_ON_ONCE(READ_ONCE(p->__sched_prio) != -1);
-		if (WARN_ON_ONCE(wake_cpu >= nr_cpu_ids))
-			return;
-		if (wake_cpu == cpu)
-			resched_curr(rq);
-		else
-			kick_preempt_cpu(wake_cpu);
-		return;
-	}
-
-	preempt_list_add_locked(p, rq);
-}
-
 /*
  * finish_task() and migrate_preempt_task() re-place a task that runs nowhere.
  * When their scan locked a target, the task is handed to it directly through
@@ -2422,17 +2388,32 @@ static __always_inline bool preempt_handoff_ok(struct task_struct *p, struct rq 
 	       task_sched_prio(p) < READ_ONCE(cpu_prio(cpu));
 }
 
-static __always_inline void preempt_on_rq(struct task_struct *p, struct rq *rq)
+/*
+ * Trace the runnable task before another CPU can pick it. A direct wake
+ * already owns its destination lock. A GRQ wake has no final CPU yet.
+ */
+static __always_inline void activate_task(struct task_struct *p, struct rq *rq, bool fork)
 {
-	preempt_on_rq_locked(p, rq);
-	raw_spin_unlock(&rq->lock);
-}
-
-static __always_inline void wakeup_preempt_on_rq(struct task_struct *p, struct rq *rq)
-{
+	lockdep_assert_held(&p->pi_lock);
 	WRITE_ONCE(p->__state, TASK_RUNNING);
+	if (rq) {
+		preempt_list_add_locked(p, rq);
+	} else {
+		WRITE_ONCE(p->on_rq, TASK_ON_RQ_QUEUED);
+		ASSERT_EXCLUSIVE_WRITER(p->on_rq);
+	}
 
-	preempt_on_rq(p, rq);
+	if (fork)
+		trace_sched_wakeup_new(p);
+	else
+		trace_sched_wakeup(p);
+
+	if (rq) {
+		raw_spin_unlock(&rq->lock);
+	} else {
+		srq_enqueue_tail(&grq, p);
+		notify_queued_task(p);
+	}
 }
 
 void wakeup_modified_task(struct task_struct *p)
@@ -2448,15 +2429,15 @@ void wakeup_modified_task(struct task_struct *p)
 	rq = wakeup_rq_trylock(p, &kick_cpu);
 
 	if (rq) {
-		preempt_on_rq(p, rq);
+		preempt_list_add_locked(p, rq);
+		raw_spin_unlock(&rq->lock);
 		return;
 	}
 
-	SRQ_ENQUEUE_TASK(&grq, p,
-			 {
-				WRITE_ONCE(p->on_rq, TASK_ON_RQ_QUEUED);
-				ASSERT_EXCLUSIVE_WRITER(p->on_rq);
-			 });
+	/* pi_lock excludes other observers until the bucket owns p again. */
+	WRITE_ONCE(p->on_rq, TASK_ON_RQ_QUEUED);
+	ASSERT_EXCLUSIVE_WRITER(p->on_rq);
+	srq_enqueue_tail(&grq, p);
 	notify_queued_task(p);
 }
 
@@ -2978,7 +2959,6 @@ static __always_inline void sched_info_wakeup(struct task_struct *p, u64 now)
 
 static inline void ttwu_do_activate(struct task_struct *p, int wake_flags)
 {
-	struct sched_run_queue *srq = cpu_srq(0);
 	struct rq *rq;
 	u64 now = local_clock();
 
@@ -2995,10 +2975,7 @@ static inline void ttwu_do_activate(struct task_struct *p, int wake_flags)
 
 	if (p->nr_cpus_allowed > 1 && !is_migration_disabled(p))
 		wakeup_check_affinity(p);
-	trace_sched_wakeup(p);
-	/* Preserve the delay-accounting boundary for IO and traced wakes. */
-	sched_info_wakeup(p, p->in_iowait || trace_sched_wakeup_enabled() ?
-			  local_clock() : now);
+	sched_info_wakeup(p, p->in_iowait ? local_clock() : now);
 
 	if ((wake_flags & WF_CURRENT_CPU) && cpumask_test_cpu(smp_processor_id(), p->cpus_ptr)) {
 		rq = this_rq();
@@ -3033,12 +3010,8 @@ static inline void ttwu_do_activate(struct task_struct *p, int wake_flags)
 			update_rq_clock(rq);
 			cpufreq_update_util(rq, SCHED_CPUFREQ_IOWAIT);
 		}
-
-		wakeup_preempt_on_rq(p, rq);
-	} else {
-		activate_task(p, srq);
-		notify_queued_task(p);
 	}
+	activate_task(p, rq, false);
 }
 
 /*
@@ -3502,13 +3475,8 @@ int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 			 * "RUNNING && on_rq == 0" state in this scheduler is produced
 			 * under p->pi_lock, which we hold here, so no such transition
 			 * can be in flight underneath us:
-			 *   - wakeup_preempt_on_rq() sets __state=RUNNING then
-			 *     on_rq=PREEMPT, always under pi_lock (ttwu_do_activate,
-			 *     wake_up_new_task, wakeup_modified_task, activate_task);
-			 *   - the MIGRATING (on_rq==2) setters in _task_rq_lock() and
-			 *     __task_modify_lock() run under pi_lock;
-			 *   - the ttwu WAKING window uses __state==TASK_WAKING, not
-			 *     RUNNING, and on_rq==WAKING(11) is never written;
+			 *   - activate_task() holds pi_lock through publication;
+			 *   - the MIGRATING (on_rq==2) transitions hold pi_lock;
 			 *   - a wakeup handed to another CPU (ttwu_queue_wakelist())
 			 *     stays TASK_WAKING until sched_ttwu_pending() activates
 			 *     the task there, under pi_lock, as the waker would have.
@@ -3517,7 +3485,7 @@ int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 			 * misclassified here and the same p->pq_node enqueued twice.
 			 *
 			 * Require on_rq == 0 exactly (not merely !queued && !preempt)
-			 * so MIGRATING/WAKING/any future on_rq encoding cannot slip
+			 * so MIGRATING or any future on_rq encoding cannot slip
 			 * through. Do NOT enqueue here -- fall through to the normal
 			 * path below, which performs the required
 			 * WRITE_ONCE(TASK_WAKING) + smp_cond_load_acquire(&p->on_cpu)
@@ -4053,17 +4021,10 @@ void wake_up_new_task(struct task_struct *p)
 	rseq_sched_set_ids_changed(p);
 	wakeup_check_affinity(p);
 	this_cpu_inc(alt_nr_running);
-	trace_sched_wakeup_new(p);
 	sched_info_wakeup(p, local_clock());
 
 	rq = wakeup_rq_trylock(p, &kick_cpu);
-
-	if (rq)
-		wakeup_preempt_on_rq(p, rq);
-	else {
-		activate_task(p, cpu_srq(0));
-		notify_queued_task(p);
-	}
+	activate_task(p, rq, true);
 
 	raw_spin_unlock_irqrestore(&p->pi_lock, flags);
 }
@@ -4311,7 +4272,7 @@ static inline void finish_task(struct task_struct *prev, struct rq *rq)
 				tick_cpu = (kick_cpu < nr_cpu_ids) ?
 					nr_cpu_ids : queued_task_tick_dependency_cpu(prev);
 
-				SRQ_ENQUEUE_TASK(srq, prev, );
+				srq_enqueue_tail(srq, prev);
 
 				if (kick_cpu < nr_cpu_ids)
 					kick_preempt_cpu(kick_cpu);
@@ -5643,7 +5604,8 @@ static noinline void migrate_preempt_task(struct task_struct *p, const int cpu)
 	tick_cpu = (kick_cpu < nr_cpu_ids) ?
 		nr_cpu_ids : queued_task_tick_dependency_cpu(p);
 
-	activate_task(p, cpu_srq(cpu));
+	WRITE_ONCE(p->on_rq, TASK_ON_RQ_QUEUED);
+	srq_enqueue_tail(&grq, p);
 	if (kick_cpu < nr_cpu_ids)
 		kick_preempt_cpu(kick_cpu);
 	else

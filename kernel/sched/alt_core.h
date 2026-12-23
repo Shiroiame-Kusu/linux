@@ -110,7 +110,7 @@ extern void wakeup_modified_task(struct task_struct *p);
  * Unlink @target from the producer stack @head in place. The caller must hold
  * the bucket's lock: all removers (SRQ_DEQUEUE_TASK(), and the
  * srq_bucket_refill() drain) serialize on it, so interior ->next pointers
- * are stable under the lock. The only lock-free writer is SRQ_ENQUEUE_TASK()'s
+ * are stable under the lock. The only lock-free writer is srq_enqueue_tail()'s
  * llist_add(), which just prepends -- it can only race the head cmpxchg,
  * never an interior unlink, and a failed cmpxchg means @target gained a
  * predecessor that the walk below then finds.
@@ -120,7 +120,7 @@ extern void wakeup_modified_task(struct task_struct *p);
  * loop retrying against concurrent adds while the lock is held.
  *
  * A false return is a legitimate, self-healing race, not a bug.
- * SRQ_ENQUEUE_TASK() publishes p->__sched_prio (and on_rq=QUEUED) before
+ * srq_enqueue_tail() publishes p->__sched_prio (and on_rq=QUEUED) before
  * its lock-free llist_add(), so a concurrent __task_modify_lock() dequeuer
  * holding the bucket lock can observe the membership token while pq_node is not
  * yet linked. SRQ_DEQUEUE_TASK() then returns false and every caller
@@ -131,7 +131,8 @@ extern void wakeup_modified_task(struct task_struct *p);
 static __always_inline
 bool sched_llist_unlink(struct llist_head *head, struct llist_node *target)
 {
-	struct llist_node *first = READ_ONCE(head->first);
+	/* Acquire the arrival link before reading target->next. */
+	struct llist_node *first = smp_load_acquire(&head->first);
 	struct llist_node *node;
 
 	if (!first)
@@ -172,7 +173,7 @@ extern void srq_kick_idle_cpu(void);
 
 /*
  * Retire @idx's bitmap bit once its bucket has drained. Only the arrivals
- * stack can gain an entry behind our back -- SRQ_ENQUEUE_TASK()'s llist_add()
+ * stack can gain an entry behind our back -- srq_enqueue_tail()'s llist_add()
  * stays lock-free -- so it alone needs the clear/re-check dance; the FIFO is
  * stable under the bucket lock.
  *
@@ -320,16 +321,16 @@ struct task_struct *srq_bucket_refill(struct sched_run_queue *srq, const int idx
  * kept on preempt_lists), so its cpus_ptr is its cpus_mask, and any affinity
  * change dequeues and re-enqueues it through here.
  */
-#define SRQ_ENQUEUE_TASK(srq, p, __modify_body__)		\
-{								\
-	int sched_prio = task_sched_prio(p);			\
-								\
-	WRITE_ONCE(p->__sched_prio, sched_prio);		\
-	p->pq_any_cpu = p->nr_cpus_allowed >= nr_cpu_ids;	\
-	__modify_body__						\
-	llist_add(&p->pq_node, &(srq)->arrivals[sched_prio].head);	\
-	srq_bucket_bit_announce(srq, sched_prio);		\
-	this_cpu_inc(grq_nr_queued);				\
+static inline void srq_enqueue_tail(struct sched_run_queue *srq, struct task_struct *p)
+{
+	int rank = task_sched_prio(p);
+
+	p->pq_any_cpu = p->nr_cpus_allowed >= nr_cpu_ids;
+	/* Observers can lock the bucket before llist_add(). */
+	smp_store_release(&p->__sched_prio, rank);
+	llist_add(&p->pq_node, &srq->arrivals[rank].head);
+	srq_bucket_bit_announce(srq, rank);
+	this_cpu_inc(grq_nr_queued);
 }
 
 /*

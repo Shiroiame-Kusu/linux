@@ -517,7 +517,7 @@ struct srq_bucket {
 } ____cacheline_aligned;
 
 /*
- * A grq bucket's producer side, the lock-free stack SRQ_ENQUEUE_TASK() pushes
+ * A grq bucket's producer side, the lock-free stack srq_enqueue_tail() pushes
  * onto from every CPU. On a line of its own, so those cmpxchgs do not steal
  * the consumer line from a lock holder in the middle of a pick.
  */
@@ -566,7 +566,7 @@ static inline struct sched_run_queue *rq_srq(struct rq *rq)
 
 /*
  * Whether the grq holds a task, read off the bucket bitmap every pick reads
- * anyway. Every enqueuer makes sure its bucket's bit is set (SRQ_ENQUEUE_TASK()),
+ * anyway. Every enqueuer makes sure its bucket's bit is set (srq_enqueue_tail()),
  * and the one transient clear of a populated bucket's bit --
  * srq_bucket_bit_update()'s clear-and-recheck -- kicks an idle CPU when it
  * finds a late arrival, so a CPU entering idle on a stale "empty" is woken.
