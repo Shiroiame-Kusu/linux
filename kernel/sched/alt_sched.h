@@ -321,7 +321,7 @@ enum {
 	NR_CPU_AFFINITY_LEVELS
 };
 
-DECLARE_PER_CPU_ALIGNED(cpumask_t [NR_CPU_AFFINITY_LEVELS], cpu_affinity_masks);
+DECLARE_PER_CPU_ALIGNED(cpumask_var_t [NR_CPU_AFFINITY_LEVELS], cpu_affinity_masks);
 
 extern void resched_latency_warn(int cpu, u64 latency);
 

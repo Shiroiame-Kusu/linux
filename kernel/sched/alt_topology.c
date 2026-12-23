@@ -96,12 +96,12 @@ static __always_inline void sched_set_idle_mask(const unsigned int cpu)
 		topo -= CPU_TOPOLOGY_UCORE_SMT;
 		if (cpumask_intersects(smt_mask, sched_idle_mask)) {
 			for_each_cpu(i, smt_mask)
-				cpumask_set_cpu(i, cpu_sched_prio_mask + topo);
+				cpumask_set_cpu(i, cpu_sched_prio_mask[topo]);
 			sched_prio_level_publish(topo);
 
 			topo += 3;
 			for_each_cpu(i, smt_mask)
-				cpumask_clear_cpu(i, cpu_sched_prio_mask + topo);
+				cpumask_clear_cpu(i, cpu_sched_prio_mask[topo]);
 			sched_prio_level_retire(topo);
 		} else {
 			topo += 3;
@@ -137,17 +137,17 @@ static __always_inline void sched_clear_idle_mask(const unsigned int cpu)
 		int i;
 
 		topo -= CPU_TOPOLOGY_UCORE_SMT;
-		if (cpumask_test_cpu(cpu, cpu_sched_prio_mask + topo)) {
+		if (cpumask_test_cpu(cpu, cpu_sched_prio_mask[topo])) {
 			for_each_cpu(i, smt_mask)
-				cpumask_clear_cpu(i, cpu_sched_prio_mask + topo);
+				cpumask_clear_cpu(i, cpu_sched_prio_mask[topo]);
 			sched_prio_level_retire(topo);
 
 			topo += 3;
 			for_each_cpu(i, smt_mask) {
 				if (i == cpu)
-					cpumask_clear_cpu(i, cpu_sched_prio_mask + topo);
+					cpumask_clear_cpu(i, cpu_sched_prio_mask[topo]);
 				else
-					cpumask_set_cpu(i, cpu_sched_prio_mask + topo);
+					cpumask_set_cpu(i, cpu_sched_prio_mask[topo]);
 			}
 			sched_prio_level_publish(topo);
 		} else {
@@ -235,7 +235,7 @@ static __always_inline int sched_cpu_promote_level(const int cpu, struct task_st
 
 	better = sched_bits_below(cpu_sched_prio_bitmap, level);
 	for (; better; better &= better - 1)
-		if (cpumask_intersects(cpu_sched_prio_mask + __ffs(better), p->cpus_ptr))
+		if (cpumask_intersects(cpu_sched_prio_mask[__ffs(better)], p->cpus_ptr))
 			return level;
 
 	return -1;
@@ -261,8 +261,8 @@ bool cpus_share_cache(int this_cpu, int that_cpu)
 /*
  * CPU topology mask
  */
-DEFINE_PER_CPU_ALIGNED(cpumask_t [NR_CPU_AFFINITY_LEVELS], cpu_affinity_masks);
-DEFINE_PER_CPU_ALIGNED(cpumask_t *, cpu_affinity_end_mask);
+DEFINE_PER_CPU_ALIGNED(cpumask_var_t [NR_CPU_AFFINITY_LEVELS], cpu_affinity_masks);
+DEFINE_PER_CPU_ALIGNED(cpumask_var_t *, cpu_affinity_end_mask);
 
 static inline void sched_init_topology_early(void)
 {
@@ -270,10 +270,15 @@ static inline void sched_init_topology_early(void)
 
 	for_each_possible_cpu(cpu) {
 		/* init topo masks */
-		cpumask_t *tmp = per_cpu(cpu_affinity_masks, cpu);
+		cpumask_var_t *tmp = per_cpu(cpu_affinity_masks, cpu);
+		int i;
 
-		cpumask_copy(tmp, cpu_possible_mask);
-		cpumask_clear_cpu(cpu, tmp);
+		for (i = 0; i < NR_CPU_AFFINITY_LEVELS; i++)
+			zalloc_cpumask_var_node(&tmp[i], GFP_KERNEL | __GFP_NOFAIL,
+						cpu_to_node(cpu));
+
+		cpumask_copy(*tmp, cpu_possible_mask);
+		cpumask_clear_cpu(cpu, *tmp);
 		per_cpu(cpu_affinity_end_mask, cpu) = ++tmp;
 	}
 }
@@ -388,13 +393,13 @@ static inline void sched_init_cpu_topology(void)
 }
 
 #define TOPOLOGY_CPUMASK(name, mask, last)					\
-	if (cpumask_and(topo, topo, mask)) {					\
+	if (cpumask_and(*topo, *topo, mask)) {					\
 		printk(KERN_INFO "sched: cpu#%02d affinity: 0x%08lx - "#name,	\
-		       cpu, topo->bits[0]);						\
+		       cpu, (*topo)->bits[0]);						\
 		topo++;								\
 	}									\
 	if (!last)								\
-		bitmap_complement(cpumask_bits(topo), cpumask_bits(mask),	\
+		bitmap_complement(cpumask_bits(*topo), cpumask_bits(mask),	\
 				  nr_cpumask_bits);
 
 static inline void sched_init_topology(void)
@@ -405,13 +410,13 @@ static inline void sched_init_topology(void)
 
 	/* CPU topology setup */
 	for_each_online_cpu(cpu) {
-		cpumask_t *topo = per_cpu(cpu_affinity_masks, cpu);
+		cpumask_var_t *topo = per_cpu(cpu_affinity_masks, cpu);
 		int cpu_topo __maybe_unused;
 
 		sched_refresh_cpu_topology(cpu);
 		cpu_topo = per_cpu(sched_cpu_topo, cpu);
 
-		bitmap_complement(cpumask_bits(topo), cpumask_bits(cpumask_of(cpu)),
+		bitmap_complement(cpumask_bits(*topo), cpumask_bits(cpumask_of(cpu)),
 				  nr_cpumask_bits);
 #ifdef CONFIG_SCHED_SMT
 		TOPOLOGY_CPUMASK(smt, topology_sibling_cpumask(cpu), false);

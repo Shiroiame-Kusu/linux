@@ -3515,18 +3515,18 @@ void partition_sched_domains(int ndoms_new, cpumask_var_t doms_new[],
 {}
 
 #ifdef CONFIG_NUMA
-DECLARE_PER_CPU_ALIGNED(cpumask_t *, cpu_affinity_end_mask);
+DECLARE_PER_CPU_ALIGNED(cpumask_var_t *, cpu_affinity_end_mask);
 
 int sched_numa_find_closest(const struct cpumask *cpus, int cpu)
 {
-	const struct cpumask *mask, *end = per_cpu(cpu_affinity_end_mask, cpu);
+	cpumask_var_t *mask, *end = per_cpu(cpu_affinity_end_mask, cpu);
 
 	if (cpu_online(cpu) && cpumask_test_cpu(cpu, cpus))
 		return cpu;
 
 	/* Prefer a nearby sibling or cache domain within the local node. */
 	for (mask = per_cpu(cpu_affinity_masks, cpu); end && mask < end; mask++) {
-		int i = cpumask_first_and_and(cpus, mask, cpu_online_mask);
+		int i = cpumask_first_and_and(cpus, *mask, cpu_online_mask);
 
 		if (i < nr_cpu_ids && cpu_to_node(i) == cpu_to_node(cpu))
 			return i;

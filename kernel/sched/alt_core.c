@@ -157,10 +157,11 @@ static DEFINE_PER_CPU(int, alt_nr_running);
 static DEFINE_PER_CPU_SHARED_ALIGNED(int, sched_cpu_prio);
 #define cpu_prio(cpu)	per_cpu(sched_cpu_prio, (cpu))
 
-cpumask_t cpu_sched_prio_mask[SCHED_LEVELS]			____cacheline_aligned_in_smp;
+static cpumask_var_t cpu_sched_prio_mask[SCHED_LEVELS] ____cacheline_aligned_in_smp;
 DECLARE_BITMAP(cpu_sched_prio_bitmap, SCHED_LEVELS)		____cacheline_aligned_in_smp;
 
-#define sched_idle_mask	(cpu_sched_prio_mask + SCHED_LEVELS - 1 - IDLE_TASK_SCHED_PRIO)
+#define SCHED_IDLE_LEVEL	(SCHED_LEVELS - 1 - IDLE_TASK_SCHED_PRIO)
+#define sched_idle_mask	cpu_sched_prio_mask[SCHED_IDLE_LEVEL]
 
 /*
  * cpu_sched_prio_bitmap has a bit per populated cpu_sched_prio_mask[] level,
@@ -191,24 +192,24 @@ static __always_inline void sched_prio_level_publish(const int idx)
 
 static __always_inline void sched_prio_level_retire(const int idx)
 {
-	if (!cpumask_empty(cpu_sched_prio_mask + idx))
+	if (!cpumask_empty(cpu_sched_prio_mask[idx]))
 		return;
 
 	clear_bit(idx, cpu_sched_prio_bitmap);
 	smp_mb__after_atomic();
-	if (!cpumask_empty(cpu_sched_prio_mask + idx))
+	if (!cpumask_empty(cpu_sched_prio_mask[idx]))
 		set_bit(idx, cpu_sched_prio_bitmap);
 }
 
 static __always_inline void sched_prio_level_join(const int cpu, const int idx)
 {
-	cpumask_set_cpu(cpu, cpu_sched_prio_mask + idx);
+	cpumask_set_cpu(cpu, cpu_sched_prio_mask[idx]);
 	sched_prio_level_publish(idx);
 }
 
 static __always_inline void sched_prio_level_leave(const int cpu, const int idx)
 {
-	cpumask_clear_cpu(cpu, cpu_sched_prio_mask + idx);
+	cpumask_clear_cpu(cpu, cpu_sched_prio_mask[idx]);
 	sched_prio_level_retire(idx);
 }
 
@@ -262,8 +263,15 @@ static inline const struct cpumask *task_user_cpus(struct task_struct *p)
 	return p->user_cpus_ptr;
 }
 
-/* sched_run_queue related functions */
-static inline void sched_run_queue_init(struct sched_run_queue *q)
+#ifdef CONFIG_CPUMASK_OFFSTACK
+/* Keep independent ranks on separate cache lines even with few CPUs. */
+static struct cpumask *__init alloc_sched_mask(void)
+{
+	return kzalloc(ALIGN(cpumask_size(), SMP_CACHE_BYTES), GFP_KERNEL | __GFP_NOFAIL);
+}
+#endif
+
+static void __init sched_run_queue_init(struct sched_run_queue *q)
 {
 	int i;
 
@@ -920,8 +928,8 @@ void nohz_balance_enter_idle(int cpu) {}
 int get_nohz_timer_target(void)
 {
 	int i, cpu = smp_processor_id(), default_cpu = -1;
-	struct cpumask *mask;
-	const struct cpumask *hk_mask, *end_mask;
+	cpumask_var_t *mask, *end_mask;
+	const struct cpumask *hk_mask;
 
 	if (housekeeping_cpu(cpu, HK_TYPE_KERNEL_NOISE)) {
 		if (!idle_cpu(cpu))
@@ -933,7 +941,7 @@ int get_nohz_timer_target(void)
 	end_mask = per_cpu(cpu_affinity_end_mask, cpu);
 
 	for (mask = per_cpu(cpu_affinity_masks, cpu); mask < end_mask; mask++)
-		for_each_cpu_and(i, mask, hk_mask)
+		for_each_cpu_and(i, *mask, hk_mask)
 			if (cpu_online(i) && !idle_cpu(i))
 				return i;
 
@@ -1999,7 +2007,7 @@ static inline struct rq *try_wakeup_candidate(struct task_struct *p, int cpu,
 	if (likely(rq->online && is_cpu_allowed(p, cpu))) {
 		if (level < SCHED_LEVELS - 1 - IDLE_TASK_SCHED_PRIO) {
 			if (prio == IDLE_TASK_SCHED_PRIO &&
-			    cpumask_test_cpu(cpu, cpu_sched_prio_mask + level))
+			    cpumask_test_cpu(cpu, cpu_sched_prio_mask[level]))
 				return rq;
 		} else if (sched_prio < prio) {
 			return rq;
@@ -2028,8 +2036,9 @@ __wakeup_rq_trylock(struct task_struct *p, const int sched_prio,
 {
 	struct rq *rq;
 	const int preempt_idx = SCHED_LEVELS - 1 - sched_prio;
+	const unsigned int words = BITS_TO_LONGS(nr_cpu_ids);
 	int cpu = task_cpu(p), level;
-	const struct cpumask *end_mask;
+	cpumask_var_t *end_mask;
 	bool try_prev;
 
 	*kick_cpu = nr_cpu_ids;
@@ -2055,7 +2064,7 @@ __wakeup_rq_trylock(struct task_struct *p, const int sched_prio,
 	 * the fastest idle core.
 	 */
 	if (try_prev && SCHED_PCORE_IDLE_LEVEL < preempt_idx &&
-	    cpumask_test_cpu(cpu, cpu_sched_prio_mask + SCHED_PCORE_IDLE_LEVEL)) {
+	    cpumask_test_cpu(cpu, cpu_sched_prio_mask[SCHED_PCORE_IDLE_LEVEL])) {
 		rq = try_wakeup_candidate(p, cpu, SCHED_PCORE_IDLE_LEVEL, sched_prio, kick_cpu);
 		if (rq)
 			return rq;
@@ -2067,7 +2076,9 @@ __wakeup_rq_trylock(struct task_struct *p, const int sched_prio,
 	for (level = sched_next_bit(cpu_sched_prio_bitmap, preempt_idx, 0);
 	     level < preempt_idx;
 	     level = sched_next_bit(cpu_sched_prio_bitmap, preempt_idx, level + 1)) {
-		const struct cpumask *mask, *prio_mask = cpu_sched_prio_mask + level;
+		const struct cpumask *prio_mask = cpu_sched_prio_mask[level];
+		cpumask_var_t *mask;
+		unsigned long candidates = 0;
 
 		if (try_prev && cpumask_test_cpu(cpu, prio_mask)) {
 			rq = try_wakeup_candidate(p, cpu, level, sched_prio, kick_cpu);
@@ -2076,13 +2087,26 @@ __wakeup_rq_trylock(struct task_struct *p, const int sched_prio,
 			if (*kick_cpu == cpu)
 				try_prev = false;
 		}
+
+		/* Skip every topology ring for a disjoint single-word level. */
+		if (words == 1) {
+			candidates = READ_ONCE(cpumask_bits(prio_mask)[0]) &
+				     cpumask_bits(p->cpus_ptr)[0] & ~BIT(cpu);
+			if (skip_cpu >= 0)
+				candidates &= ~BIT(skip_cpu);
+			if (!candidates)
+				continue;
+		}
 		for (mask = per_cpu(cpu_affinity_masks, cpu); mask < end_mask; mask++) {
 			unsigned int word;
 
-			for (word = 0; word < BITS_TO_LONGS(nr_cpu_ids); word++) {
-				unsigned long bits = READ_ONCE(cpumask_bits(prio_mask)[word]) &
-						     cpumask_bits(mask)[word] &
-						     cpumask_bits(p->cpus_ptr)[word];
+			for (word = 0; word < words; word++) {
+				unsigned long bits = candidates;
+
+				if (words != 1)
+					bits = READ_ONCE(cpumask_bits(prio_mask)[word]) &
+					       cpumask_bits(p->cpus_ptr)[word];
+				bits &= cpumask_bits(*mask)[word];
 
 				for (; bits; bits &= bits - 1) {
 					int i = word * BITS_PER_LONG + __ffs(bits);
@@ -5092,7 +5116,7 @@ static void alt_sched_levels_show(struct seq_file *m)
 	 * wakeup placement cannot see, so flag it.
 	 */
 	for (i = 0; i < SCHED_LEVELS; i++) {
-		const struct cpumask *mask = cpu_sched_prio_mask + i;
+		const struct cpumask *mask = cpu_sched_prio_mask[i];
 		bool bit = test_bit(i, cpu_sched_prio_bitmap);
 		bool populated = !cpumask_empty(mask);
 
@@ -5474,7 +5498,7 @@ static bool srq_has_remote_level(int cpu, int limit)
 	int level;
 
 	for_each_set_bit(level, cpu_sched_prio_bitmap, limit)
-		if (cpumask_any_but(&cpu_sched_prio_mask[level], cpu) < nr_cpu_ids)
+		if (cpumask_any_but(cpu_sched_prio_mask[level], cpu) < nr_cpu_ids)
 			return true;
 	return false;
 }
@@ -5484,7 +5508,7 @@ static int srq_remote_target(struct task_struct *p, int cpu, int limit)
 	int level, i;
 
 	for_each_set_bit(level, cpu_sched_prio_bitmap, limit)
-		for_each_cpu_and(i, p->cpus_ptr, &cpu_sched_prio_mask[level])
+		for_each_cpu_and(i, p->cpus_ptr, cpu_sched_prio_mask[level])
 			if (i != cpu && srq_task_allowed(p, i))
 				return i;
 	return nr_cpu_ids;
@@ -7672,6 +7696,10 @@ void __init sched_init(void)
 
 	wait_bit_init();
 
+#ifdef CONFIG_CPUMASK_OFFSTACK
+	for (i = 0; i < SCHED_LEVELS; i++)
+		cpu_sched_prio_mask[i] = alloc_sched_mask();
+#endif
 	sched_run_queue_init(&grq);
 	for_each_possible_cpu(i) {
 		WRITE_ONCE(cpu_prio(i), IDLE_TASK_SCHED_PRIO);
@@ -7701,7 +7729,8 @@ void __init sched_init(void)
 
 		hrtick_rq_init(rq);
 
-		zalloc_cpumask_var_node(&rq->scratch_mask, GFP_KERNEL, cpu_to_node(i));
+		zalloc_cpumask_var_node(&rq->scratch_mask, GFP_KERNEL | __GFP_NOFAIL,
+					cpu_to_node(i));
 	}
 	/* Set rq->online for cpu 0 */
 	cpu_rq(0)->online = true;
