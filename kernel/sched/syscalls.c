@@ -206,6 +206,11 @@ int task_prio(const struct task_struct *p)
  * (BMQ)normal, batch, idle[0 ... 53]  [100 ... 139]          0/[-20 ... 19]/[-7 ... 7]
  * (PDS)normal, batch, idle[0 ... 39]            100          0/[-20 ... 19]
  * fifo, rr             [-1 ... -100]     [99 ... 0]  [0 ... 99]
+ *
+ * BMQ reports the dynamic normal priority: p->prio plus the current sleep
+ * boost, which is the value userspace sees in /proc/PID/stat. It is not the
+ * bitmap rank (nice is halved into a rank) and SCHED_IDLE tasks report their
+ * underlying nice value here.
  */
 	return (p->prio < MAX_RT_PRIO) ? p->prio - MAX_RT_PRIO :
 		task_sched_prio_normal(p, task_rq(p));
