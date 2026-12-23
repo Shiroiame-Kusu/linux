@@ -2551,8 +2551,11 @@ static inline void __migrate_enable(void)
 	 */
 	guard(preempt)();
 #ifdef CONFIG_SCHED_ALT
-	/* Restore affinity and finish pending moves in one critical section. */
-	___migrate_enable();
+	/* Only a context switch can have pinned cpus_ptr. */
+	if (unlikely(p->cpus_ptr != &p->cpus_mask))
+		___migrate_enable();
+	else
+		p->migration_disabled = 0;
 #else
 	if (unlikely(p->cpus_ptr != &p->cpus_mask))
 		___migrate_enable();
@@ -2585,10 +2588,6 @@ static inline void __migrate_disable(void)
 	guard(preempt)();
 	this_rq_pinned()++;
 	p->migration_disabled = 1;
-#ifdef CONFIG_SCHED_ALT
-	/* Affinity setters update cpus_mask while the task stays pinned. */
-	WRITE_ONCE(p->cpus_ptr, cpumask_of(smp_processor_id()));
-#endif
 }
 #else /* !COMPILE_OFFSETS */
 static inline void __migrate_disable(void) { }
