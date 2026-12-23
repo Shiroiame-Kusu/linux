@@ -28,6 +28,9 @@ gets an expiry request and, on full dynticks, a tick dependency.
 The search ends once all eligible RR CPUs have been covered.
 
 Fork charges the parent's execution before splitting its remaining slice.
+The child starts with zero dynamic priority adjustment, even if the
+parent was boosted or deboosted at fork.
+
 A fully deboosted, pinned ordinary task with no competition or pending
 scheduler work can renew its slice directly at the local tick, even if
 the global queue holds work known to be ineligible on that CPU.
@@ -51,6 +54,11 @@ NORMAL and BATCH combine nice and a dynamic adjustment into 32 ranks.
 Consuming a slice increases the adjustment up to +12. Blocking and sleep
 reduce it, down to -12 for NORMAL and 0 for BATCH. These adjustments affect
 scheduling. CPU accounting continues to classify nice time by static nice.
+
+For tasks outside the real-time priority range, field 18 of /proc/PID/stat
+reports 32 plus nice plus the dynamic adjustment. A nice-0 child therefore
+starts at 32. This formula also applies to SCHED_IDLE tasks despite their
+separate queue rank. Field 19 reports the static nice value.
 
 A runnable task entering BATCH loses any negative adjustment immediately.
 On an ordinary expiry the picker admits peers at the same rank. When
@@ -194,20 +202,20 @@ LFBMQ supports CPU accounting and cpuset affinity. It has no SCHED_DEADLINE,
 SCHED_ISO, per-task utilization clamps, or CPU controller weights and quotas.
 Select the standard scheduler for workloads that require these facilities.
 
-A forked task starts with no sleep boost or deboost; transient parent
-priority adjustment is not inherited across fork.
-
 See Documentation/admin-guide/sysctl/kernel.rst for sched_ttwu_queue,
 sched_yield_to and yield_type. The sched selftests include lfbmq for
-ordinary service during blocking handoffs, runnable counts, yields and
-wakeups during affinity changes. Set LFBMQ_TEST_GRQ=1 to include the
-concurrent pick and affinity test with two quiet CPUs and a control CPU.
+ordinary service during blocking handoffs, runnable counts, yields,
+fork priorities and wakeups during affinity changes. Set LFBMQ_TEST_GRQ=1
+to include the concurrent pick and affinity test with two quiet CPUs and
+a control CPU.
 
 The lfbmq_rt test requires an explicitly opted-in disposable virtual
 machine. Use at least three CPUs for mixed-affinity tests, including FIFO
 service across remote takeovers, mixed-queue ordering, affinity changes
-and repeated priority changes. With yield_type=0 the suite skips only
-the cases that depend on yielding.
+and repeated priority changes. Pipe tests check that a pinned FIFO writer
+and a movable reader can both run. With CONFIG_EVENTFD, a single write
+wakes six FIFO readers to check priority order when a second CPU becomes
+available. Setting yield_type=0 skips the cases that depend on yielding.
 Boot with nohz_full= on the last two test CPUs to exercise RR preemption
 and BATCH service after a switch to FIFO with both ticks stopped.
 With at least four CPUs, include the last three in nohz_full= to test

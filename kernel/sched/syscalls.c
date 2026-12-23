@@ -191,6 +191,12 @@ SYSCALL_DEFINE1(nice, int, increment)
  *
  * Return: The priority value as seen by users in /proc.
  *
+ * BMQ reports 32 + nice + boost_prio for tasks outside the RT range.
+ * This includes SCHED_IDLE even though it has a separate queue rank.
+ * Field 18 of /proc/PID/stat holds this priority, and field 19 holds nice.
+ *
+ * The following table describes the standard scheduler.
+ *
  * sched policy         return value   kernel prio    user prio/nice
  *
  * normal, batch, idle     [0 ... 39]  [100 ... 139]          0/[-20 ... 19]
@@ -200,18 +206,6 @@ SYSCALL_DEFINE1(nice, int, increment)
 int task_prio(const struct task_struct *p)
 {
 #ifdef CONFIG_SCHED_ALT
-/*
- * sched policy         return value   kernel prio    user prio/nice
- *
- * (BMQ)normal, batch, idle[0 ... 53]  [100 ... 139]          0/[-20 ... 19]/[-7 ... 7]
- * (PDS)normal, batch, idle[0 ... 39]            100          0/[-20 ... 19]
- * fifo, rr             [-1 ... -100]     [99 ... 0]  [0 ... 99]
- *
- * BMQ reports the dynamic normal priority: p->prio plus the current sleep
- * boost, which is the value userspace sees in /proc/PID/stat. It is not the
- * bitmap rank (nice is halved into a rank) and SCHED_IDLE tasks report their
- * underlying nice value here.
- */
 	return (p->prio < MAX_RT_PRIO) ? p->prio - MAX_RT_PRIO :
 		task_sched_prio_normal(p, task_rq(p));
 #else
