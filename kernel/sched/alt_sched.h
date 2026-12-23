@@ -742,6 +742,9 @@ unsigned long sugov_effective_cpu_perf(int cpu, unsigned long actual,
 #ifdef CONFIG_CPU_FREQ_GOV_SCHEDUTIL
 void sugov_update_busy(u64 time);
 void sugov_update_idle(u64 time);
+#ifdef CONFIG_NO_HZ_FULL
+void sugov_refresh_busy(struct rq *rq);
+#endif
 #else
 static inline void sugov_update_busy(u64 time) { }
 static inline void sugov_update_idle(u64 time) { }

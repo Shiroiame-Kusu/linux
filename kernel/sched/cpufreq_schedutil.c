@@ -71,6 +71,15 @@ struct sugov_cpu {
 #ifdef CONFIG_NO_HZ_COMMON
 	unsigned long		saved_idle_calls;
 #endif
+#if defined(CONFIG_SCHED_ALT) && defined(CONFIG_NO_HZ_FULL)
+	bool			busy_retried;
+	bool			busy_active;
+	bool			busy_restart;
+	bool			remote_rejected;
+	unsigned int		busy_freq;
+	struct hrtimer		busy_timer;
+	struct irq_work		busy_work;
+#endif
 };
 
 static DEFINE_PER_CPU(struct sugov_cpu, sugov_cpu);
@@ -93,6 +102,166 @@ static u64 sugov_duty_window(struct sugov_policy *sg_policy)
 	return max_t(u64, RQ_LOAD_WINDOW_NS, READ_ONCE(sg_policy->freq_update_delay_ns));
 }
 
+#ifdef CONFIG_NO_HZ_FULL
+/*
+ * A CPU leaving idle may lose its tick before it has a full sample.
+ * Respect the policy deadline. A sibling can advance that deadline, so
+ * allow a deferred sample to follow it once. With a current-frequency
+ * reference, only a strictly increasing applied frequency justifies
+ * another full-load sample. Slow drivers signal completion in sugov_work().
+ */
+static u64 sugov_busy_delay(struct sugov_cpu *sg_cpu, u64 time, bool initial)
+{
+	struct sugov_policy *sg_policy = sg_cpu->sg_policy;
+	struct cpufreq_policy *policy = sg_policy->policy;
+	bool full, shared = policy_is_shared(policy);
+	unsigned int freq, ceiling = READ_ONCE(policy->max);
+	u64 earliest;
+
+	if (shared)
+		raw_spin_lock(&sg_policy->update_lock);
+	freq = sg_policy->next_freq;
+	full = sg_cpu->util >= arch_scale_cpu_capacity(sg_cpu->cpu);
+	earliest = sg_policy->last_freq_update_time + READ_ONCE(sg_policy->freq_update_delay_ns);
+	if (shared)
+		raw_spin_unlock(&sg_policy->update_lock);
+
+	if (!initial && sg_cpu->last_sample != time) {
+		if (sg_cpu->busy_retried || earliest <= time)
+			return 0;
+		sg_cpu->busy_retried = true;
+		return earliest - time;
+	}
+
+	if (initial) {
+		if (full && (arch_scale_freq_invariant() || freq >= ceiling) &&
+		    !READ_ONCE(sg_policy->limits_changed) &&
+		    (!shared || cpu_rq(sg_cpu->cpu)->load_util == U8_MAX))
+			return 0;
+		sg_cpu->busy_freq = READ_ONCE(policy->cur);
+	} else {
+		unsigned int applied = READ_ONCE(policy->cur);
+
+		if (!full || !policy->fast_switch_enabled || arch_scale_freq_invariant() ||
+		    arch_scale_freq_ref(policy->cpu) || freq >= ceiling ||
+		    applied >= ceiling || applied <= sg_cpu->busy_freq)
+			return 0;
+		sg_cpu->busy_freq = applied;
+	}
+
+	sg_cpu->busy_retried = false;
+	return earliest > time ? max_t(u64, earliest - time, RQ_LOAD_WINDOW_NS) :
+				 RQ_LOAD_WINDOW_NS;
+}
+
+static void sugov_arm_busy(struct sugov_cpu *sg_cpu, u64 delay)
+{
+	enum hrtimer_mode mode = HRTIMER_MODE_REL_HARD;
+
+	/*
+	 * Remote capability does not imply a timely remote tick. Let timer
+	 * migration prefer a housekeeping CPU when the policy permits it.
+	 */
+	if (!sg_cpu->sg_policy->policy->dvfs_possible_from_any_cpu)
+		mode |= HRTIMER_MODE_PINNED;
+	sg_cpu->busy_active = true;
+	hrtimer_start(&sg_cpu->busy_timer, ns_to_ktime(delay), mode);
+}
+
+/* An active timer off the queue is in its callback or awaiting local IRQ work. */
+static bool sugov_busy_imminent(struct sugov_cpu *sg_cpu)
+{
+	struct hrtimer *timer = &sg_cpu->busy_timer;
+
+	return sg_cpu->busy_active && (!hrtimer_is_queued(timer) ||
+				       __hrtimer_get_remaining(timer, true) <= RQ_LOAD_WINDOW_NS);
+}
+
+/*
+ * A saturated CPU may have stopped both the tick and its busy timer.
+ * Force a fresh sample even if a sibling already consumed limits_changed.
+ * Allow a full load window after a wake or a change of frequency reference.
+ */
+static void sugov_restart_busy(struct cpufreq_policy *policy)
+{
+	int cpu;
+
+	if (!tick_nohz_full_enabled())
+		return;
+
+	for_each_cpu_and(cpu, policy->cpus, tick_nohz_full_mask) {
+		struct sugov_cpu *sg_cpu = per_cpu_ptr(&sugov_cpu, cpu);
+		struct rq *rq = cpu_rq(cpu);
+
+		/* Serialize with idle entry and the next idle-to-busy sample. */
+		guard(raw_spinlock_irqsave)(&rq->lock);
+		if (rq->curr == rq->idle || !cpu_active(cpu) || !sugov_hook_active(sg_cpu, cpu))
+			continue;
+
+		sg_cpu->busy_retried = false;
+		sg_cpu->busy_freq = READ_ONCE(policy->cur);
+		/* Repeated changes must not postpone an imminent sample. */
+		if (sg_cpu->busy_restart || sugov_busy_imminent(sg_cpu))
+			continue;
+		if (policy->dvfs_possible_from_any_cpu || cpu == smp_processor_id()) {
+			sugov_arm_busy(sg_cpu, RQ_LOAD_WINDOW_NS);
+		} else {
+			/* Only the owner can start its pinned timer. */
+			sg_cpu->busy_restart = true;
+			irq_work_queue_on(&sg_cpu->busy_work, cpu);
+		}
+	}
+}
+
+static void sugov_sample_busy(struct sugov_cpu *sg_cpu)
+{
+	struct rq *rq = cpu_rq(sg_cpu->cpu);
+	u64 delay;
+
+	guard(raw_spinlock)(&rq->lock);
+	if (rq->curr == rq->idle || !cpu_active(sg_cpu->cpu) ||
+	    !sugov_hook_active(sg_cpu, sg_cpu->cpu))
+		return;
+	if (sg_cpu->busy_restart) {
+		sg_cpu->busy_restart = false;
+		/* The pinned timer may have caught up before the owner IRQ. */
+		if (!sugov_busy_imminent(sg_cpu)) {
+			sugov_arm_busy(sg_cpu, RQ_LOAD_WINDOW_NS);
+			return;
+		}
+	}
+	/*
+	 * Idle entry cannot wait on a callback taking this lock. If the
+	 * CPU woke again, a newly queued timer owns the next sample.
+	 */
+	if (!sg_cpu->busy_active || hrtimer_is_queued(&sg_cpu->busy_timer))
+		return;
+
+	sg_cpu->remote_rejected = false;
+	sugov_refresh_busy(rq);
+	/* The housekeeping CPU's hook may have changed since the attempt. */
+	if (sg_cpu->remote_rejected && sg_cpu->cpu != smp_processor_id()) {
+		irq_work_queue_on(&sg_cpu->busy_work, sg_cpu->cpu);
+		return;
+	}
+	sg_cpu->busy_active = false;
+	delay = sugov_busy_delay(sg_cpu, rq->clock, false);
+	if (delay)
+		sugov_arm_busy(sg_cpu, delay);
+}
+
+static void sugov_busy_work(struct irq_work *work)
+{
+	sugov_sample_busy(container_of(work, struct sugov_cpu, busy_work));
+}
+
+static enum hrtimer_restart sugov_busy_timer(struct hrtimer *timer)
+{
+	sugov_sample_busy(container_of(timer, struct sugov_cpu, busy_timer));
+	return HRTIMER_NORESTART;
+}
+#endif
+
 /*
  * A train of short bursts can miss every tick and end before each delayed
  * sample. Idle-exit samples alone can only raise the request. After
@@ -107,6 +276,14 @@ void sugov_update_idle(u64 time)
 
 	if (!sugov_hook_active(sg_cpu, smp_processor_id()))
 		return;
+#ifdef CONFIG_NO_HZ_FULL
+	/* Never wait for a callback taking rq->lock. Stop drains it fully. */
+	if (tick_nohz_full_cpu(sg_cpu->cpu)) {
+		sg_cpu->busy_active = false;
+		sg_cpu->busy_restart = false;
+		hrtimer_try_to_cancel(&sg_cpu->busy_timer);
+	}
+#endif
 	/*
 	 * A tick partway through a sub-ms burst can miss the idle portion
 	 * of every cycle. Only discard the window after a sample with a
@@ -163,6 +340,14 @@ void sugov_update_busy(u64 time)
 		sg_cpu->last_sample = time;
 		sg_cpu->update_util.func(&sg_cpu->update_util, time, SCHED_CPUFREQ_IDLE_EXIT);
 	}
+#ifdef CONFIG_NO_HZ_FULL
+	if (tick_nohz_full_cpu(sg_cpu->cpu)) {
+		u64 delay = sugov_busy_delay(sg_cpu, time, true);
+
+		if (delay)
+			sugov_arm_busy(sg_cpu, delay);
+	}
+#endif
 }
 #endif
 
@@ -191,8 +376,9 @@ static void sugov_update_rate_limit_us_sync(struct sugov_policy *sg_policy)
 	sugov_update_rate_limit_us(sg_policy);
 }
 
-static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
+static bool sugov_should_update_freq(struct sugov_cpu *sg_cpu, u64 time)
 {
+	struct sugov_policy *sg_policy = sg_cpu->sg_policy;
 	s64 delta_ns;
 
 	/*
@@ -210,8 +396,12 @@ static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
 	 * This is needed on the slow switching platforms too to prevent CPUs
 	 * going offline from leaving stale IRQ work items behind.
 	 */
-	if (!cpufreq_this_cpu_can_update(sg_policy->policy))
+	if (!cpufreq_this_cpu_can_update(sg_policy->policy)) {
+#if defined(CONFIG_SCHED_ALT) && defined(CONFIG_NO_HZ_FULL)
+		sg_cpu->remote_rejected = true;
+#endif
 		return false;
+	}
 
 	if (unlikely(READ_ONCE(sg_policy->limits_changed))) {
 		WRITE_ONCE(sg_policy->limits_changed, false);
@@ -588,7 +778,7 @@ static inline bool sugov_update_single_common(struct sugov_cpu *sg_cpu,
 
 	ignore_dl_rate_limit(sg_cpu);
 
-	if (!sugov_should_update_freq(sg_cpu->sg_policy, time))
+	if (!sugov_should_update_freq(sg_cpu, time))
 		return false;
 
 #ifdef CONFIG_SCHED_ALT
@@ -770,7 +960,7 @@ sugov_update_shared(struct update_util_data *hook, u64 time, unsigned int flags)
 
 	ignore_dl_rate_limit(sg_cpu);
 
-	if (sugov_should_update_freq(sg_policy, time)) {
+	if (sugov_should_update_freq(sg_cpu, time)) {
 #ifdef CONFIG_SCHED_ALT
 		sg_cpu->last_sample = time;
 #endif
@@ -779,10 +969,20 @@ sugov_update_shared(struct update_util_data *hook, u64 time, unsigned int flags)
 		if (!sugov_update_next_freq(sg_policy, time, next_f))
 			goto unlock;
 
-		if (sg_policy->policy->fast_switch_enabled)
+		if (sg_policy->policy->fast_switch_enabled) {
+#if defined(CONFIG_SCHED_ALT) && defined(CONFIG_NO_HZ_FULL)
+			/*
+			 * A sibling may have lowered the policy since idle exit.
+			 * Compare this step with the actual reference used under
+			 * update_lock, even if both are below the wake frequency.
+			 */
+			if (sg_cpu->busy_active)
+				sg_cpu->busy_freq = READ_ONCE(sg_policy->policy->cur);
+#endif
 			cpufreq_driver_fast_switch(sg_policy->policy, next_f);
-		else
+		} else {
 			sugov_deferred_update(sg_policy);
+		}
 	}
 unlock:
 	raw_spin_unlock(&sg_policy->update_lock);
@@ -791,7 +991,8 @@ unlock:
 static void sugov_work(struct kthread_work *work)
 {
 	struct sugov_policy *sg_policy = container_of(work, struct sugov_policy, work);
-	unsigned int freq;
+	struct cpufreq_policy *policy = sg_policy->policy;
+	unsigned int freq, prev __maybe_unused;
 	unsigned long flags;
 
 	/*
@@ -810,8 +1011,19 @@ static void sugov_work(struct kthread_work *work)
 	raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
 
 	mutex_lock(&sg_policy->work_lock);
-	__cpufreq_driver_target(sg_policy->policy, freq, CPUFREQ_RELATION_L);
+	prev = policy->cur;
+	__cpufreq_driver_target(policy, freq, CPUFREQ_RELATION_L);
 	mutex_unlock(&sg_policy->work_lock);
+#if defined(CONFIG_SCHED_ALT) && defined(CONFIG_NO_HZ_FULL)
+	/*
+	 * A completed upward step changes the reference for the next sample.
+	 * Never poll a slow driver from a timer while it is applying the request.
+	 */
+	if (tick_nohz_full_enabled() && !arch_scale_freq_invariant() &&
+	    !arch_scale_freq_ref(policy->cpu) && READ_ONCE(policy->cur) > prev &&
+	    READ_ONCE(policy->cur) < READ_ONCE(policy->max))
+		sugov_restart_busy(policy);
+#endif
 }
 
 static void sugov_irq_work(struct irq_work *irq_work)
@@ -1124,6 +1336,11 @@ static int sugov_start(struct cpufreq_policy *policy)
 		memset(sg_cpu, 0, sizeof(*sg_cpu));
 		sg_cpu->cpu = cpu;
 		sg_cpu->sg_policy = sg_policy;
+#if defined(CONFIG_SCHED_ALT) && defined(CONFIG_NO_HZ_FULL)
+		sg_cpu->busy_work = IRQ_WORK_INIT_HARD(sugov_busy_work);
+		hrtimer_setup(&sg_cpu->busy_timer, sugov_busy_timer,
+			      CLOCK_MONOTONIC, HRTIMER_MODE_REL_HARD);
+#endif
 	}
 
 	/*
@@ -1158,6 +1375,14 @@ static void sugov_stop(struct cpufreq_policy *policy)
 
 	synchronize_rcu();
 
+#if defined(CONFIG_SCHED_ALT) && defined(CONFIG_NO_HZ_FULL)
+	/* All users of the old hook have finished arming the timer. */
+	for_each_cpu(cpu, policy->cpus) {
+		hrtimer_cancel(&per_cpu(sugov_cpu, cpu).busy_timer);
+		irq_work_sync(&per_cpu(sugov_cpu, cpu).busy_work);
+	}
+#endif
+
 	if (!policy->fast_switch_enabled) {
 		irq_work_sync(&sg_policy->irq_work);
 		kthread_cancel_work_sync(&sg_policy->work);
@@ -1184,6 +1409,9 @@ static void sugov_limits(struct cpufreq_policy *policy)
 	smp_wmb();
 
 	WRITE_ONCE(sg_policy->limits_changed, true);
+#if defined(CONFIG_SCHED_ALT) && defined(CONFIG_NO_HZ_FULL)
+	sugov_restart_busy(policy);
+#endif
 }
 
 static struct cpufreq_governor schedutil_gov = {

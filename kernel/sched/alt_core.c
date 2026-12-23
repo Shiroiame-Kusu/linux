@@ -593,6 +593,15 @@ static inline void cpufreq_update_util(struct rq *rq, unsigned int flags)
 }
 #endif /* !CONFIG_CPU_FREQ */
 
+#if defined(CONFIG_CPU_FREQ_GOV_SCHEDUTIL) && defined(CONFIG_NO_HZ_FULL)
+void sugov_refresh_busy(struct rq *rq)
+{
+	lockdep_assert_rq_held(rq);
+	update_rq_clock(rq);
+	cpufreq_update_util(rq, 0);
+}
+#endif
+
 #ifdef CONFIG_NO_HZ_FULL
 /*
  * Tick may be needed by tasks in the runqueue depending on their policy and
