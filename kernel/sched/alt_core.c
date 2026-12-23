@@ -6000,20 +6000,13 @@ static inline bool prefer_handoff(const struct alt_local_queue *q,
  * Ingress is detached once. Pinned waiters become residents, while the
  * best movable handoff stays protected by this rq lock until we either
  * commit to it or re-place it. New arrivals will kick their destination.
- *
- * Re-placing a movable loser scans other CPUs, so bound how many are handled
- * under this rq lock and schedule the remainder for the next pick. Otherwise a
- * wake storm on ingress makes one scheduling decision O(waiters x scan).
  */
-#define PREEMPT_DRAIN_BUDGET	4
-
 static struct task_struct *drain_preempt_list(struct rq *rq)
 {
 	struct llist_head *head = this_cpu_ptr(&preempt_list);
 	struct task_struct *p, *n, *best = NULL;
-	struct llist_node *nodes, *rest = NULL;
 	int cpu = cpu_of(rq), best_prio = SCHED_QUEUE_BITS;
-	int budget = PREEMPT_DRAIN_BUDGET;
+	struct llist_node *nodes;
 
 	if (llist_empty(head))
 		return NULL;
@@ -6044,20 +6037,7 @@ static struct task_struct *drain_preempt_list(struct rq *rq)
 		}
 		if (unlikely(p == rq->local.yield_target))
 			rq->local.yield_target = NULL;
-		if (budget > 0) {
-			budget--;
-			migrate_preempt_task(p, cpu);
-		} else {
-			p->pq_node.next = rest;
-			rest = &p->pq_node;
-		}
-	}
-	if (rest) {
-		struct llist_node *node, *next;
-
-		llist_for_each_safe(node, next, rest)
-			llist_add(node, head);
-		resched_curr(rq);
+		migrate_preempt_task(p, cpu);
 	}
 	return best;
 }
