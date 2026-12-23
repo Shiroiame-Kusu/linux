@@ -171,11 +171,9 @@ static __always_inline void sched_clear_idle_mask(const unsigned int cpu)
 }
 
 /*
- * Slice-expiry promotion: the idle level @cpu would sit at once @p left it,
- * if a CPU @p may run on is idle at a better one -- a faster core class, or
- * with SMT a core with no busy sibling -- else -1. pick_next_task() then
- * switches to the idle task instead of renewing @p here and finish_task()
- * hands @p over, see finish_task_promote().
+ * Return the exclusive bound on idle levels for a slice-expiry move.
+ * Normally require a better core. An equivalent idle core can also
+ * free this CPU for ordinary work that cannot run anywhere else.
  *
  * This is what moves a CPU-bound task off a slower core. It used to be done
  * from the other end: every U/P-core entering idle trylocked the rq of each
@@ -210,18 +208,27 @@ static __always_inline void sched_clear_idle_mask(const unsigned int cpu)
  */
 #define SCHED_PROMOTE_MINOR_SLICES	8
 
-static __always_inline int sched_cpu_promote_level(const int cpu, struct task_struct *p,
-						   const u64 ran)
+static __always_inline int sched_cpu_promote_level(struct rq *rq, struct task_struct *p)
 {
+	const int cpu = cpu_of(rq);
 	const int topo = READ_ONCE(per_cpu(sched_cpu_topo, cpu));
+	const u64 ran = rq->clock_task - rq->curr_arrival;
 	int level = (topo & CPU_TOPOLOGY_MASK) - 1;
 	unsigned long better;
+	bool release;
 
-	/* Untyped CPUs have no idle levels to compare; pinned tasks stay. */
-	if (level < 0 || 1 == p->nr_cpus_allowed || is_migration_disabled(p))
+	if (p->nr_cpus_allowed == 1 || is_migration_disabled(p))
 		return -1;
 
-	if (ran < (sysctl_sched_base_slice >> 1))
+	release = rq->local.nr && rq->local.best >= MIN_SCHED_NORMAL_PRIO &&
+		  rq->local.best < USER_IDLE_SCHED_PRIO && fair_policy(p->policy) &&
+		  !rt_task(p);
+	if (level < 0) {
+		/* Untyped cores publish only the generic idle level. */
+		return release && cpumask_intersects(sched_idle_mask, p->cpus_ptr) ?
+		       SCHED_IDLE_LEVEL + 1 : -1;
+	}
+	if (!release && ran < (sysctl_sched_base_slice >> 1))
 		return -1;
 
 #ifdef CONFIG_SCHED_SMT
@@ -236,8 +243,10 @@ static __always_inline int sched_cpu_promote_level(const int cpu, struct task_st
 	 * it count -- with SMT, the cores that are idle in full. The handoff in
 	 * finish_task_promote() scans below the level returned here.
 	 */
-	if (level % 3 == CPU_TOPOLOGY_PCORE - 1 &&
-	    ran < (u64)SCHED_PROMOTE_MINOR_SLICES * sysctl_sched_base_slice)
+	if (release)
+		level++;
+	else if (level % 3 == CPU_TOPOLOGY_PCORE - 1 &&
+		 ran < (u64)SCHED_PROMOTE_MINOR_SLICES * sysctl_sched_base_slice)
 		level--;
 
 	better = sched_bits_below(cpu_sched_prio_bitmap, level);
