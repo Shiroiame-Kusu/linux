@@ -502,6 +502,9 @@ static inline void update_curr(struct rq *rq, struct task_struct *p)
 	cgroup_account_cputime(p, ns);
 	account_group_exec_runtime(p, ns);
 
+	/* Charge actual execution once, including short runs ending in sleep. */
+	if (fair_policy(p->policy) && !rt_task(p))
+		rq->fair_runtime += ns;
 	p->time_slice -= ns;
 	p->last_ran = rq->clock_task;
 }
@@ -6290,11 +6293,38 @@ static struct task_struct *pick_range(struct rq *rq, struct task_struct *incomin
 }
 
 /*
- * Reserve one in eight ordinary expiries for a rotating nonempty BMQ
- * rank. Waiting does not otherwise improve the rank of a CPU-bound task.
- * RT (including PI) always wins and user idle never participates.
+ * Retain the eight-slice service budget across blocks and preemptions.
+ * RT always wins. Only an ordinary selection spends the pending turn.
  */
 #define BMQ_SERVICE_INTERVAL	8
+
+static struct task_struct *pick_service(struct rq *rq, struct task_struct *incoming,
+					int limit, bool *service)
+{
+	struct alt_local_queue *q = &rq->local;
+	struct task_struct *next;
+	int start = q->fair_cursor;
+
+	next = pick_range(rq, incoming, 0, MIN_SCHED_NORMAL_PRIO, true);
+	if (next)
+		return next;
+
+	next = pick_range(rq, incoming, start, USER_IDLE_SCHED_PRIO, true);
+	if (!next && start != MIN_SCHED_NORMAL_PRIO)
+		next = pick_range(rq, incoming, MIN_SCHED_NORMAL_PRIO, start, true);
+	/* No ordinary waiter also ends the contention interval. */
+	rq->fair_runtime = 0;
+	if (next) {
+		*service = true;
+		q->fair_cursor = task_sched_prio(next) + 1;
+		if (q->fair_cursor >= USER_IDLE_SCHED_PRIO)
+			q->fair_cursor = MIN_SCHED_NORMAL_PRIO;
+	} else if (limit > USER_IDLE_SCHED_PRIO) {
+		/* Preserve the ordinary picker's user-idle fallback and rotation. */
+		next = pick_range(rq, incoming, USER_IDLE_SCHED_PRIO, limit, false);
+	}
+	return next;
+}
 
 static struct task_struct *pick_next_task(int cpu, struct rq *rq, int expired, bool *service)
 {
@@ -6311,24 +6341,12 @@ repick:
 	incoming = drain_preempt_list(rq);
 	local_only = !incoming && !srq_has_work(rq_srq(rq));
 	if (local_only && !q->nr) {
+		rq->fair_runtime = 0;
 		next = NULL;
-	} else if (expired && !blocked && rank >= MIN_SCHED_NORMAL_PRIO &&
-		   rank < USER_IDLE_SCHED_PRIO && !q->yield_target &&
-		   ++q->fair_slices == BMQ_SERVICE_INTERVAL) {
-		int start = q->fair_cursor;
-
-		q->fair_slices = 0;
-		next = pick_range(rq, incoming, 0, MIN_SCHED_NORMAL_PRIO, true);
-		if (!next)
-			next = pick_range(rq, incoming, start, USER_IDLE_SCHED_PRIO, true);
-		if (!next && start != MIN_SCHED_NORMAL_PRIO)
-			next = pick_range(rq, incoming, MIN_SCHED_NORMAL_PRIO, start, true);
-		if (next && task_sched_prio(next) >= MIN_SCHED_NORMAL_PRIO) {
-			*service = true;
-			q->fair_cursor = task_sched_prio(next) + 1;
-			if (q->fair_cursor >= USER_IDLE_SCHED_PRIO)
-				q->fair_cursor = MIN_SCHED_NORMAL_PRIO;
-		}
+	} else if (rq->fair_runtime >= (u64)BMQ_SERVICE_INTERVAL * sysctl_sched_base_slice &&
+		   (blocked || (expired && rank >= MIN_SCHED_NORMAL_PRIO) || rq->curr == idle) &&
+		   !q->yield_target) {
+		next = pick_service(rq, incoming, limit, service);
 	} else if (local_only) {
 		next = pick_local_best(rq, limit);
 	} else if (!incoming && !q->nr) {
@@ -9216,6 +9234,12 @@ struct sched_change_ctx *sched_change_begin(struct task_struct *p, unsigned int 
 	 * enqueue.
 	 */
 	WARN_ON_ONCE(flags & 0xFFFF0000);
+
+	/* Account the old policy and effective priority before changing either. */
+	if (rq->curr == p && p != rq->idle) {
+		update_rq_clock(rq);
+		update_curr(rq, p);
+	}
 
 	*ctx = (struct sched_change_ctx){
 		.p = p,

@@ -153,12 +153,13 @@ static_assert(WF_TTWU == SD_BALANCE_WAKE);
 struct alt_local_queue {
 	DECLARE_BITMAP(bitmap, SCHED_QUEUE_BITS);
 	unsigned int nr;
-	unsigned int best;
-	unsigned int fair_slices;
-	unsigned int fair_cursor;
+	u8 best;
+	u8 fair_cursor;
 	struct task_struct *yield_target;
 	struct task_struct *head[SCHED_QUEUE_BITS];
 };
+
+static_assert(SCHED_QUEUE_BITS <= U8_MAX);
 
 struct rq;
 struct cpuidle_state;
@@ -240,6 +241,7 @@ struct rq {
 	 * sched_cpu_promote_level().
 	 */
 	u64			curr_arrival;
+	u64			fair_runtime; /* ordinary CPU time since rotating service */
 
 #ifdef CONFIG_SCHED_HRTICK
 	struct hrtimer		hrtick_timer;
