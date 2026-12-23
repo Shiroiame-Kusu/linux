@@ -1783,14 +1783,16 @@ static void local_dequeue(struct rq *rq, struct task_struct *p)
 	WRITE_ONCE(q->nr, q->nr - 1);
 }
 
-static void local_move_first(struct rq *rq, struct task_struct *p)
+/*
+ * A directed yield prefers a resident for this pick only. Physically
+ * moving it to the front would reorder the FIFO if stronger work won.
+ * Displaced ingress drops the hint before transferring ownership.
+ */
+static inline struct task_struct *local_first(struct alt_local_queue *q, int rank)
 {
-	struct task_struct **head = &rq->local.head[p->local_prio];
-
-	if (*head != p) {
-		list_move_tail(&p->pq_fifo, &(*head)->pq_fifo);
-		*head = p;
-	}
+	if (unlikely(q->yield_target) && q->yield_target->local_prio == rank)
+		return q->yield_target;
+	return q->head[rank];
 }
 
 static __always_inline void __queue_preempt_locked(struct rq *rq, struct task_struct *p, int prio)
@@ -5567,24 +5569,33 @@ static struct task_struct *drain_preempt_list(struct rq *rq)
 	if (llist_empty(head))
 		return NULL;
 
-	nodes = llist_reverse_order(llist_del_all(head));
+	nodes = llist_del_all(head);
+	if (nodes && nodes->next)
+		nodes = llist_reverse_order(nodes);
 	llist_for_each_entry_safe(p, n, nodes, pq_node) {
 		int prio = task_sched_prio(p);
 
 		p->pq_node.next = NULL;
 		if (!preempt_task_can_run_on(p, cpu)) {
+			if (unlikely(p == rq->local.yield_target))
+				rq->local.yield_target = NULL;
 			migrate_disallowed_task(p, cpu);
-		} else if (p->nr_cpus_allowed == 1 || is_migration_disabled(p)) {
-			local_enqueue(rq, p, prio);
-		} else if (prio < best_prio ||
-			   (prio == best_prio && prefer_handoff(&rq->local, p, best))) {
-			if (best)
-				migrate_preempt_task(best, cpu);
-			best_prio = prio;
-			best = p;
-		} else {
-			migrate_preempt_task(p, cpu);
+			continue;
 		}
+		if (p->nr_cpus_allowed == 1 || is_migration_disabled(p)) {
+			local_enqueue(rq, p, prio);
+			continue;
+		}
+		if (prio < best_prio ||
+		    (prio == best_prio && prefer_handoff(&rq->local, p, best))) {
+			best_prio = prio;
+			swap(best, p);
+			if (!p)
+				continue;
+		}
+		if (unlikely(p == rq->local.yield_target))
+			rq->local.yield_target = NULL;
+		migrate_preempt_task(p, cpu);
 	}
 	return best;
 }
@@ -5794,7 +5805,7 @@ static struct task_struct *pick_range(struct rq *rq, struct task_struct *incomin
 		prio = q->best < first ? sched_next_bit(q->bitmap, limit, first) :
 					 min_t(int, q->best, limit);
 		if (prio < limit)
-			local = q->head[prio];
+			local = local_first(q, prio);
 	}
 	if (incoming) {
 		int rank = task_sched_prio(incoming);
@@ -5860,7 +5871,8 @@ repick:
 	} else {
 		next = pick_range(rq, incoming, 0, limit, false);
 	}
-	q->yield_target = NULL;
+	if (unlikely(q->yield_target))
+		q->yield_target = NULL;
 	if (incoming && next != incoming)
 		migrate_preempt_task(incoming, cpu);
 	if (next)
@@ -6001,8 +6013,6 @@ int yield_to_task(struct task_struct *p)
 	yield_task(rq);
 	if (handoff)
 		preempt_list_add_locked(p, rq);
-	if (p->local_prio >= 0)
-		local_move_first(rq, p);
 	rq->local.yield_target = p;
 	schedstat_inc(rq->yld_count);
 	raw_spin_unlock(&rq->lock);
