@@ -5,6 +5,8 @@
  */
 #define _GNU_SOURCE
 #include <sched.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -15,14 +17,19 @@
 
 #define NS_PER_MS 1000000LL
 #define MAX_WORKERS 16
+#define YIELDS 4096
 
-enum test { NORMAL, IDLE, MIXED_NICE, RUNNABLE };
+enum test { NORMAL, IDLE, MIXED_NICE, RUNNABLE, YIELD_PAIR };
 
 static int cpus[3];
 
 static struct {
 	int64_t start;
 	int64_t probe_cpu;
+	atomic_int ready, warm, done;
+	atomic_int turns[2];
+	int64_t yield_cpu[2];
+	long switches[2];
 } *shared;
 
 static int64_t now(clockid_t clock)
@@ -57,6 +64,62 @@ static int pin(int cpu, bool both)
 	return sched_setaffinity(0, sizeof(set), &set);
 }
 
+/* Keep both peers runnable until the slower one finishes measuring. */
+static void yield_barrier(atomic_int *arrived)
+{
+	int64_t end = now(CLOCK_MONOTONIC) + 1000 * NS_PER_MS;
+
+	atomic_fetch_add(arrived, 1);
+	while (*arrived < 2) {
+		if (sched_yield() || (*arrived < 2 && now(CLOCK_MONOTONIC) >= end))
+			_exit(KSFT_FAIL);
+	}
+}
+
+static long context_switches(void)
+{
+	struct rusage usage;
+
+	if (getrusage(RUSAGE_SELF, &usage))
+		_exit(KSFT_FAIL);
+	return usage.ru_nvcsw + usage.ru_nivcsw;
+}
+
+static void yield_pair(int index)
+{
+	int64_t used;
+	long before;
+	int i;
+
+	yield_barrier(&shared->ready);
+	/*
+	 * Check actual peer progress separately. An unrelated preemption
+	 * also increments the switch counter used by the timed loop. The
+	 * peer can be preempted between resuming and publishing its turn.
+	 * Require a switch on every yield, then wait for its acknowledgment.
+	 * The controller enforces the deadline on both workers.
+	 */
+	for (i = 1; i <= 128; i++) {
+		shared->turns[index] = i;
+		do {
+			before = context_switches();
+			if (sched_yield() || context_switches() == before)
+				_exit(KSFT_FAIL);
+		} while (shared->turns[1 - index] < i);
+	}
+	yield_barrier(&shared->warm);
+	before = context_switches();
+	used = now(CLOCK_PROCESS_CPUTIME_ID);
+	for (i = 0; i < YIELDS; i++) {
+		if (sched_yield())
+			_exit(KSFT_FAIL);
+	}
+	shared->yield_cpu[index] = now(CLOCK_PROCESS_CPUTIME_ID) - used;
+	shared->switches[index] = context_switches() - before;
+	yield_barrier(&shared->done);
+	_exit(KSFT_PASS);
+}
+
 static void worker(enum test test, int index, bool probe, int gate)
 {
 	struct sched_param param = {};
@@ -67,7 +130,7 @@ static void worker(enum test test, int index, bool probe, int gate)
 
 	if (pin(cpu, pair && probe))
 		_exit(KSFT_FAIL);
-	if (test == IDLE) {
+	if (test == IDLE || test == YIELD_PAIR) {
 		if (syscall(SYS_sched_setscheduler, 0, SCHED_IDLE, &param))
 			_exit(KSFT_FAIL);
 	} else if (setpriority(PRIO_PROCESS, 0, test == MIXED_NICE ?
@@ -78,6 +141,8 @@ static void worker(enum test test, int index, bool probe, int gate)
 	/* The controller publishes a common deadline and closes the pipe. */
 	if (read(gate, &byte, 1) != 0 || !shared->start)
 		_exit(KSFT_FAIL);
+	if (test == YIELD_PAIR)
+		yield_pair(index);
 	start = shared->start;
 	end = start + 800 * NS_PER_MS;
 	if (now(CLOCK_MONOTONIC) >= start)
@@ -125,9 +190,29 @@ static bool runnable_count(const pid_t *pids)
 	return system >= MAX_WORKERS;
 }
 
+/* The controller has its own CPU, even if an idle worker cannot make progress. */
+static int wait_worker(pid_t pid, int64_t end)
+{
+	int status;
+
+	while (now(CLOCK_MONOTONIC) < end) {
+		pid_t ret = waitpid(pid, &status, WNOHANG);
+
+		if (ret == pid)
+			return WIFEXITED(status) ? WEXITSTATUS(status) : KSFT_FAIL;
+		if (ret < 0 && errno != EINTR)
+			return KSFT_FAIL;
+		usleep(1000);
+	}
+	kill(pid, SIGKILL);
+	waitpid(pid, &status, 0);
+	return KSFT_FAIL;
+}
+
 static void run(enum test test, const char *name)
 {
-	int count = test == RUNNABLE ? MAX_WORKERS : test == MIXED_NICE ? 2 : 5;
+	int count = test == RUNNABLE ? MAX_WORKERS :
+		    test == NORMAL || test == IDLE ? 5 : 2;
 	int gate[2], i, status, rc = KSFT_PASS;
 	pid_t pids[MAX_WORKERS];
 
@@ -152,20 +237,96 @@ static void run(enum test test, const char *name)
 			rc = KSFT_FAIL;
 	}
 	for (i = 0; i < count; i++) {
-		if (waitpid(pids[i], &status, 0) < 0 || !WIFEXITED(status) ||
-		    WEXITSTATUS(status) == KSFT_FAIL)
+		status = wait_worker(pids[i], shared->start + 5000 * NS_PER_MS);
+		if (status != KSFT_PASS && status != KSFT_SKIP)
 			rc = KSFT_FAIL;
-		else if (rc == KSFT_PASS && WEXITSTATUS(status) == KSFT_SKIP)
+		else if (rc == KSFT_PASS && status == KSFT_SKIP)
 			rc = KSFT_SKIP;
 	}
 	if (rc == KSFT_SKIP)
 		ksft_test_result_skip("%s (worker missed setup window)\n", name);
+	else if (test == YIELD_PAIR)
+		ksft_test_result(rc == KSFT_PASS && shared->switches[0] >= YIELDS &&
+				 shared->switches[1] >= YIELDS,
+				 "%s (%d yields each, %ld/%ld switches, %lld CPU ns/yield)\n",
+				 name, YIELDS, shared->switches[0], shared->switches[1],
+				 (long long)(shared->yield_cpu[0] + shared->yield_cpu[1]) /
+				 (2 * YIELDS));
 	else if (test == RUNNABLE)
 		ksft_test_result(rc == KSFT_PASS, "%s\n", name);
 	else
 		ksft_test_result(rc == KSFT_PASS && shared->probe_cpu >= NS_PER_MS,
 				 "%s (probe CPU time %lld us)\n", name,
 				 (long long)shared->probe_cpu / 1000);
+}
+
+/*
+ * Two nice-0 workers pass a single byte back and forth on one CPU. Their
+ * budgets usually expire on a blocking switch. The weaker probe starts
+ * the exchange and must run again after the second worker receives the
+ * byte. Only its acknowledgment allows the workers to stop. No particular
+ * tick phase, number of exchanges or minimum CPU share is required.
+ */
+static void blocking_service(void)
+{
+	int64_t end = now(CLOCK_MONOTONIC) + 5000 * NS_PER_MS;
+	int channel[2][2], i, n;
+	pid_t pids[3];
+	bool ok = true;
+
+	memset(shared, 0, sizeof(*shared));
+	if (pipe(channel[0]) || pipe(channel[1]))
+		ksft_exit_fail_perror("pipe");
+	for (n = 0; n < 3; n++) {
+		char byte = 0;
+
+		pids[n] = fork();
+		if (pids[n] < 0)
+			break;
+		if (pids[n])
+			continue;
+		if (pin(cpus[1], false))
+			_exit(KSFT_FAIL);
+		if (n == 2) {
+			struct sched_param param = {};
+
+			if (setpriority(PRIO_PROCESS, 0, 19) ||
+			    syscall(SYS_sched_setscheduler, 0, SCHED_BATCH, &param) ||
+			    write(channel[0][1], &byte, 1) != 1)
+				_exit(KSFT_FAIL);
+			while (!shared->ready)
+				if (now(CLOCK_MONOTONIC) >= end)
+					_exit(KSFT_FAIL);
+			shared->done = 1;
+			_exit(KSFT_PASS);
+		}
+		close(channel[n][1]);
+		close(channel[!n][0]);
+		while (read(channel[n][0], &byte, 1) == 1) {
+			if (byte)
+				_exit(KSFT_PASS);
+			if (now(CLOCK_MONOTONIC) >= end)
+				break;
+			if (n) {
+				shared->ready = 1;
+				byte = shared->done;
+			}
+			if (write(channel[!n][1], &byte, 1) != 1)
+				break;
+			if (byte)
+				_exit(KSFT_PASS);
+		}
+		_exit(KSFT_FAIL);
+	}
+	for (i = 0; i < 2; i++) {
+		close(channel[i][0]);
+		close(channel[i][1]);
+	}
+	for (i = 0; i < n; i++)
+		if (wait_worker(pids[i], end) != KSFT_PASS)
+			ok = false;
+	ksft_test_result(ok && n == 3 && shared->done,
+			 "lower BATCH rank runs during blocking handoffs\n");
 }
 
 int main(void)
@@ -198,12 +359,14 @@ int main(void)
 	if (shared == MAP_FAILED)
 		ksft_exit_fail_perror("mmap");
 
-	ksft_set_plan(4);
+	ksft_set_plan(6);
 	ksft_print_msg("control CPU %d, test CPUs %d and %d\n",
 		       cpus[0], cpus[1], cpus[2]);
 	run(NORMAL, "nice +19 worker among pinned peers");
 	run(IDLE, "SCHED_IDLE worker among pinned peers");
 	run(MIXED_NICE, "nice +2 worker behind nice 0");
 	run(RUNNABLE, "runnable count includes pinned waiters");
+	run(YIELD_PAIR, "pinned SCHED_IDLE peers switch on yield");
+	blocking_service();
 	ksft_finished();
 }
