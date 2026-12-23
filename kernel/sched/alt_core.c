@@ -5793,6 +5793,25 @@ pick_grq(struct rq *rq, int first, int limit, bool rotate, const struct task_str
 	return idx < limit ? pick_grq_from(rq, idx, limit, rotate, peer) : NULL;
 }
 
+/* Only used for a nonempty resident FIFO with no competing source. */
+static __always_inline struct task_struct *pick_local_best(struct rq *rq, int limit)
+{
+	struct alt_local_queue *q = &rq->local;
+	int prio = q->best;
+	struct task_struct *p;
+
+	if (prio >= limit)
+		return NULL;
+
+	/* Residents are already on this CPU. Only ingress can need a move. */
+	p = local_first(q, prio);
+	WARN_ON_ONCE(task_cpu(p) != cpu_of(rq) || p->local_prio != prio);
+	local_dequeue(rq, p);
+	WRITE_ONCE(p->on_rq, TASK_ON_RQ_QUEUED);
+	ASSERT_EXCLUSIVE_WRITER(p->on_rq);
+	return p;
+}
+
 /* Compare the first eligible waiter from each source at the same rank. */
 static struct task_struct *pick_range(struct rq *rq, struct task_struct *incoming,
 				      int first, int limit, bool rotate)
@@ -5841,7 +5860,7 @@ static struct task_struct *pick_next_task(int cpu, struct rq *rq, int expired)
 {
 	struct alt_local_queue *q = &rq->local;
 	struct task_struct *idle = rq->idle, *next, *incoming;
-	bool blocked = rq->block, repicked = false;
+	bool blocked = rq->block, repicked = false, local_only;
 	int rank = task_sched_prio(rq->curr);
 	int limit = blocked ? IDLE_TASK_SCHED_PRIO : rank + expired;
 
@@ -5850,7 +5869,8 @@ repick:
 	if (unlikely(q->nr && (!cpu_active(cpu) || cpu_dying(cpu))))
 		local_flush(rq);
 	incoming = drain_preempt_list(rq);
-	if (!incoming && !q->nr && !srq_has_work(rq_srq(rq))) {
+	local_only = !incoming && !srq_has_work(rq_srq(rq));
+	if (local_only && !q->nr) {
 		next = NULL;
 	} else if (expired && !blocked && rank >= MIN_SCHED_NORMAL_PRIO &&
 		   rank < USER_IDLE_SCHED_PRIO && !q->yield_target &&
@@ -5868,6 +5888,11 @@ repick:
 			if (q->fair_cursor >= USER_IDLE_SCHED_PRIO)
 				q->fair_cursor = MIN_SCHED_NORMAL_PRIO;
 		}
+	} else if (local_only) {
+		next = pick_local_best(rq, limit);
+	} else if (!incoming && !q->nr) {
+		/* Only the GRQ can supply a task. Avoid a second bitmap test. */
+		next = pick_grq(rq, 0, limit, false, NULL);
 	} else {
 		next = pick_range(rq, incoming, 0, limit, false);
 	}
