@@ -185,6 +185,22 @@ static inline void srq_count_dequeue(void)
 #endif
 }
 
+/* The cursor is a FIFO link, so all unlink paths must retire it. */
+static inline void srq_fifo_del(struct srq_bucket *bucket, struct task_struct *p)
+{
+	if (unlikely(bucket->skip == &p->pq_fifo))
+		bucket->skip = NULL;
+	list_del_init(&p->pq_fifo);
+}
+
+static inline void srq_clear_misses(struct sched_run_queue *srq, int idx)
+{
+	if (srq->bucket[idx].has_misses) {
+		cpumask_clear(srq->bucket[idx].misses);
+		WRITE_ONCE(srq->bucket[idx].has_misses, false);
+	}
+}
+
 /*
  * Retire @idx's bitmap bit once its bucket has drained. Only the arrivals
  * stack can gain an entry behind our back -- srq_enqueue_tail()'s llist_add()
@@ -226,6 +242,49 @@ void srq_bucket_bit_announce(struct sched_run_queue *srq, const int idx)
 		set_bit(idx, srq->bitmap);
 }
 
+static __always_inline struct llist_node *
+srq_append_arrival(struct list_head *anchor, struct task_struct *p)
+{
+	struct llist_node *next = p->pq_node.next;
+
+	/* A detached pq_node has no next, as in __sched_fork(). */
+	p->pq_node.next = NULL;
+	list_add(&p->pq_fifo, anchor);
+	return next;
+}
+
+/*
+ * Appending cannot make the old FIFO eligible. Keep exclusions for the
+ * picker's mask word when every arrival still rules those CPUs out.
+ * Filtering every word of every task under the bucket lock would make
+ * the drain scale with both the batch size and the machine size.
+ * Invalidate the published mask before the xchg seen by srq_may_run().
+ */
+static noinline struct llist_node *
+srq_refill_misses(struct sched_run_queue *srq, int idx, struct list_head *anchor)
+{
+	struct srq_bucket *bucket = &srq->bucket[idx];
+	unsigned int word = BIT_WORD(smp_processor_id());
+	unsigned long misses = cpumask_bits(bucket->misses)[word];
+	struct llist_node *node;
+
+	srq_clear_misses(srq, idx);
+	node = llist_del_all(&srq->arrivals[idx].head);
+	while (node && misses) {
+		struct task_struct *p = llist_entry(node, struct task_struct, pq_node);
+
+		if (p->pq_any_cpu)
+			return node;
+		misses &= ~cpumask_bits(p->cpus_ptr)[word];
+		node = srq_append_arrival(anchor, p);
+	}
+	if (misses) {
+		WRITE_ONCE(cpumask_bits(bucket->misses)[word], misses);
+		WRITE_ONCE(bucket->has_misses, true);
+	}
+	return node;
+}
+
 /*
  * Splice the bucket's lock-free arrivals onto the tail of its consumer FIFO,
  * oldest first. Caller holds the bucket lock; the FIFO may be empty or
@@ -254,20 +313,15 @@ struct task_struct *srq_bucket_refill(struct sched_run_queue *srq, const int idx
 	struct list_head *anchor = fifo->prev;
 	struct llist_node *node;
 
-	/* Order invalidation before the xchg observed by srq_may_run(). */
-	if (srq->bucket[idx].has_misses) {
-		cpumask_clear(&srq->misses[idx]);
-		WRITE_ONCE(srq->bucket[idx].has_misses, false);
-	}
-	node = llist_del_all(&srq->arrivals[idx].head);
+	if (unlikely(srq->bucket[idx].has_misses))
+		node = srq_refill_misses(srq, idx, anchor);
+	else
+		node = llist_del_all(&srq->arrivals[idx].head);
 
 	while (node) {
 		struct task_struct *p = llist_entry(node, struct task_struct, pq_node);
 
-		node = node->next;
-		/* Keep the __sched_fork() invariant: a detached pq_node has no next. */
-		p->pq_node.next = NULL;
-		list_add(&p->pq_fifo, anchor);
+		node = srq_append_arrival(anchor, p);
 	}
 
 	if (anchor->next == fifo)
@@ -297,7 +351,7 @@ struct task_struct *srq_bucket_refill(struct sched_run_queue *srq, const int idx
 	 * the pick; it is not O(1).						\
 	 */										\
 	if (!list_empty(&p->pq_fifo)) {							\
-		list_del_init(&p->pq_fifo);						\
+		srq_fifo_del(&(srq)->bucket[idx], p);						\
 		__found = true;								\
 	} else {									\
 		__found = sched_llist_unlink(&srq->arrivals[idx].head, &p->pq_node);	\

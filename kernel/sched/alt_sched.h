@@ -506,6 +506,12 @@ struct srq_bucket {
 	raw_spinlock_t		lock;
 	struct list_head	fifo;
 	bool			has_misses;
+	/* Under lock: CPUs in this word have rejected through skip. */
+	unsigned int		skip_word;
+	unsigned long		skip_cpus;
+	struct list_head	*skip;
+	/* CPUs that exhausted this FIFO with no eligible task. */
+	cpumask_var_t		misses;
 } ____cacheline_aligned;
 
 /*
@@ -520,8 +526,6 @@ struct srq_arrivals {
 struct sched_run_queue {
 	struct srq_bucket	bucket[SCHED_QUEUE_BITS];
 	struct srq_arrivals	arrivals[SCHED_QUEUE_BITS];
-	/* CPUs that exhausted the current FIFO with no eligible task. */
-	cpumask_t		misses[SCHED_QUEUE_BITS];
 	/*
 	 * The bitmap is read by every pick on every CPU and RMW'd on
 	 * bucket-emptiness transitions. It is also the grq's "anything
@@ -587,19 +591,24 @@ static inline bool srq_may_run(struct sched_run_queue *srq, int idx, int cpu)
 	/* Pair with the refill xchg before consuming the cached miss. */
 	if (smp_load_acquire(&srq->arrivals[idx].head.first))
 		return true;
-	return !cpumask_test_cpu(cpu, &srq->misses[idx]);
+	return !cpumask_test_cpu(cpu, srq->bucket[idx].misses);
 }
 
-static inline bool srq_has_below(int cpu, int limit)
+static __always_inline int srq_next_candidate(int cpu, int start, int limit)
 {
 	struct sched_run_queue *srq = cpu_srq(cpu);
 	int idx;
 
-	for (idx = sched_next_bit(srq->bitmap, limit, 0); idx < limit;
+	for (idx = sched_next_bit(srq->bitmap, limit, start); idx < limit;
 	     idx = sched_next_bit(srq->bitmap, limit, idx + 1))
 		if (srq_may_run(srq, idx, cpu))
-			return true;
-	return false;
+			break;
+	return idx;
+}
+
+static inline bool srq_has_below(int cpu, int limit)
+{
+	return srq_next_candidate(cpu, 0, limit) < limit;
 }
 
 static inline bool srq_has_queued(int cpu)

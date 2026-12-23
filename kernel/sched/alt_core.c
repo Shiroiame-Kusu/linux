@@ -276,7 +276,10 @@ static void __init sched_run_queue_init(struct sched_run_queue *q)
 {
 	int i;
 
-	for(i = 0; i < SCHED_QUEUE_BITS; i++) {
+	for (i = 0; i < SCHED_QUEUE_BITS; i++) {
+#ifdef CONFIG_CPUMASK_OFFSTACK
+		q->bucket[i].misses = alloc_sched_mask();
+#endif
 		raw_spin_lock_init(&q->bucket[i].lock);
 		init_llist_head(&q->arrivals[i].head);
 		INIT_LIST_HEAD(&q->bucket[i].fifo);
@@ -5558,29 +5561,53 @@ static bool wakeup_srq_task(int cpu)
 }
 
 /*
- * Under the bucket lock, look through the old FIFO and any new arrivals
- * in FIFO order. A miss applies only to this generation of the FIFO.
- * Never remember a failure caused by a CPU leaving the active set.
+ * A successful pick can follow a long ineligible prefix. Cache the last
+ * rejected link under the bucket lock, sharing that boundary between CPUs
+ * in one bitmap word. A different boundary simply replaces the hint.
+ * Appending never changes a prefix. Removing the boundary or inserting
+ * at the head invalidates it. Affinity changes detach before modifying.
  */
 static struct task_struct *srq_first_allowed(struct sched_run_queue *srq, int idx, int cpu)
 {
 	struct srq_bucket *bucket = &srq->bucket[idx];
+	struct list_head *fifo = &bucket->fifo, *pos = fifo;
 	struct task_struct *p;
+	bool missed = bucket->has_misses && cpumask_test_cpu(cpu, bucket->misses);
+	bool refilled = false;
 
-	list_for_each_entry(p, &bucket->fifo, pq_fifo)
-		if (srq_task_allowed(p, cpu))
+	if (unlikely(missed))
+		pos = fifo->prev;
+	else if (bucket->skip && bucket->skip_word == BIT_WORD(cpu) &&
+		 (bucket->skip_cpus & BIT_MASK(cpu)))
+		pos = bucket->skip;
+
+	for (;;) {
+		if (pos->next == fifo) {
+			if (refilled || llist_empty(&srq->arrivals[idx].head))
+				break;
+			if (!srq_bucket_refill(srq, idx))
+				break;
+			/* Refill already tested every new affinity for an old miss. */
+			if (missed && cpumask_test_cpu(cpu, bucket->misses))
+				return NULL;
+			refilled = true;
+		}
+		p = list_entry(pos->next, struct task_struct, pq_fifo);
+		if (srq_task_allowed(p, cpu)) {
+			if (pos != fifo && cpu_active(cpu) && !cpu_dying(cpu)) {
+				if (bucket->skip != pos || bucket->skip_word != BIT_WORD(cpu)) {
+					bucket->skip = pos;
+					bucket->skip_word = BIT_WORD(cpu);
+					bucket->skip_cpus = 0;
+				}
+				bucket->skip_cpus |= BIT_MASK(cpu);
+			}
 			return p;
-
-	if (!llist_empty(&srq->arrivals[idx].head)) {
-		p = srq_bucket_refill(srq, idx);
-		if (p)
-			list_for_each_entry_from(p, &bucket->fifo, pq_fifo)
-				if (srq_task_allowed(p, cpu))
-					return p;
+		}
+		pos = pos->next;
 	}
-
-	if (!list_empty(&bucket->fifo) && cpu_active(cpu) && !cpu_dying(cpu)) {
-		__cpumask_set_cpu(cpu, &srq->misses[idx]);
+	if (pos != fifo && cpu_active(cpu) && !cpu_dying(cpu)) {
+		__cpumask_set_cpu(cpu, bucket->misses);
 		WRITE_ONCE(bucket->has_misses, true);
 	}
 	return NULL;
@@ -5616,7 +5643,7 @@ static struct task_struct *pick_grq(struct rq *rq, int first, int limit, bool ro
 			continue;
 		}
 
-		list_del_init(&p->pq_fifo);
+		srq_fifo_del(&srq->bucket[idx], p);
 		migrated = task_cpu(p) != cpu;
 		if (migrated)
 			srq_pick_set_cpu(p, cpu);
