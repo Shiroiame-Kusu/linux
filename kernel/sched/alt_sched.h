@@ -1118,6 +1118,7 @@ struct sched_change_ctx {
 	int			flags;
 	bool			queued;
 	bool			running;
+	bool			was_rr;
 	u8			rank;
 };
 

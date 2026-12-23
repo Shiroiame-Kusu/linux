@@ -1310,9 +1310,165 @@ static noinline bool hrtick_has_peer(struct rq *rq, struct task_struct *next)
 	return srq_has_below(cpu, prio + 1);
 }
 
+/* Only transitions into or out of RR change this mask. */
+static cpumask_t hrtick_rr_cpus ____cacheline_aligned_in_smp;
+
+static inline void hrtick_rr_update(int cpu, bool was_rr, bool rr)
+{
+	if (likely(was_rr == rr))
+		return;
+	if (rr) {
+		cpumask_set_cpu(cpu, &hrtick_rr_cpus);
+		/* Publish even a same-rank FIFO -> RR change before testing the GRQ. */
+		smp_mb__after_atomic();
+	} else {
+		cpumask_clear_cpu(cpu, &hrtick_rr_cpus);
+	}
+}
+
+/* Scan the nominal expiry and outstanding request together. */
+struct hrtick_rr_cpu {
+	struct irq_work work;
+	u64 expires;
+};
+
+static void hrtick_rr_workfn(struct irq_work *work);
+static DEFINE_PER_CPU_SHARED_ALIGNED(struct hrtick_rr_cpu, hrtick_rr) = {
+	.work = IRQ_WORK_INIT_HARD(hrtick_rr_workfn),
+};
+
+static inline s64 hrtick_rr_left(struct rq *rq)
+{
+	struct task_struct *curr = rq->curr;
+
+	return curr->time_slice - (s64)(rq->clock_task - curr->last_ran);
+}
+
+/*
+ * Use rq clock time to compare expiries across CPUs. IRQ and steal
+ * time can move the actual expiry. Recheck the budget under rq->lock.
+ */
+static inline void hrtick_rr_publish(struct rq *rq)
+{
+	WRITE_ONCE(per_cpu(hrtick_rr, cpu_of(rq)).expires, rq->clock + hrtick_rr_left(rq));
+}
+
+/*
+ * Use the remaining CPU time without charging it twice or ending an
+ * unspent turn. Only the target CPU may start the pinned timer.
+ */
+static bool hrtick_rr_peer(struct rq *rq, int prio)
+{
+	struct task_struct *curr = rq->curr;
+	int cpu = cpu_of(rq);
+	s64 left;
+
+	lockdep_assert_held(&rq->lock);
+	if (curr->policy != SCHED_RR || task_sched_prio(curr) != prio ||
+	    hrtimer_is_queued(&rq->hrtick_timer) || test_tsk_need_resched(curr) ||
+	    !hrtick_enabled(rq))
+		return false;
+	update_rq_clock(rq);
+	left = hrtick_rr_left(rq);
+	if (left >= (s64)TICK_NSEC)
+		return false;
+	if (left <= 0)
+		resched_curr(rq);
+	else if (cpu == smp_processor_id())
+		hrtick_start(rq, left);
+	else
+		return irq_work_queue_on(&per_cpu(hrtick_rr, cpu).work, cpu);
+	return true;
+}
+
+static void hrtick_rr_workfn(struct irq_work *work)
+{
+	struct rq *rq = this_rq();
+
+	/* The request may outlive either task. Revalidate both on the target. */
+	guard(raw_spinlock)(&rq->lock);
+	if (rq->curr->policy == SCHED_RR && hrtick_has_peer(rq, rq->curr))
+		hrtick_rr_peer(rq, task_sched_prio(rq->curr));
+}
+
+/*
+ * The caller may hold another rq or a bucket lock. Never wait for
+ * the target lock, and let a contended CPU recheck after unlocking.
+ */
+static bool hrtick_rr_request(int cpu, int prio)
+{
+	struct irq_work *work = &per_cpu(hrtick_rr, cpu).work;
+	struct rq *rq = cpu_rq(cpu);
+	bool requested;
+
+	if (!raw_spin_trylock(&rq->lock))
+		return irq_work_queue_on(work, cpu);
+
+	/* BUSY can outlive a callback that already dropped this lock. */
+	requested = !irq_work_is_pending(work) && hrtick_rr_peer(rq, prio);
+	raw_spin_unlock(&rq->lock);
+	return requested;
+}
+
+/*
+ * Cover one new expiry per arrival. CPU order need not match slice
+ * order, and several arrivals must not all target an armed CPU. Rank
+ * the hints in one pass and retain one alternate in case a concurrent
+ * arrival claims our target. Only those two rq locks may be tried.
+ */
+static noinline int hrtick_rr_target(int prio, const struct cpumask *allowed,
+				     const struct cpumask *peers, int skip)
+{
+	int cpu, best = nr_cpu_ids, second = nr_cpu_ids, covered = nr_cpu_ids;
+	u64 first = U64_MAX, next = U64_MAX;
+
+	if (!hrtimer_highres_enabled())
+		return nr_cpu_ids;
+
+	for_each_cpu_and(cpu, allowed, peers) {
+		struct hrtick_rr_cpu *rr = per_cpu_ptr(&hrtick_rr, cpu);
+		u64 expires;
+
+		if (cpu == skip || !cpu_active(cpu) || READ_ONCE(cpu_prio(cpu)) != prio)
+			continue;
+		if (irq_work_is_busy(&rr->work) || hrtimer_is_queued(&cpu_rq(cpu)->hrtick_timer)) {
+			covered = cpu;
+			continue;
+		}
+		expires = READ_ONCE(rr->expires);
+		if (expires < first) {
+			next = first;
+			second = best;
+			first = expires;
+			best = cpu;
+		} else if (expires < next) {
+			next = expires;
+			second = cpu;
+		}
+	}
+	if (best < nr_cpu_ids) {
+		if (hrtick_rr_request(best, prio))
+			return best;
+		if (second < nr_cpu_ids && hrtick_rr_request(second, prio))
+			return second;
+	} else if (covered < nr_cpu_ids) {
+		/* An old timer may be in the process of being cancelled. */
+		hrtick_rr_request(covered, prio);
+	}
+	return covered;
+}
+
+static inline void hrtick_rr_queued(int prio, const struct cpumask *allowed, int skip)
+{
+	hrtick_rr_target(prio, allowed, &hrtick_rr_cpus, skip);
+}
+
 static __always_inline void hrtick_schedule_exit(struct rq *rq)
 {
 	struct task_struct *next = rq->curr;
+
+	if (unlikely(next->policy == SCHED_RR))
+		hrtick_rr_publish(rq);
 
 	/*
 	 * Decide after finish_task() has placed the outgoing task. It can
@@ -1355,6 +1511,15 @@ static inline void hrtick_schedule_enter(struct rq *rq)
 static inline void hrtick_schedule_exit(struct rq *rq)
 {
 }
+
+static inline void hrtick_rr_peer(struct rq *rq, int prio) { }
+static inline void hrtick_rr_queued(int prio, const struct cpumask *allowed, int skip) { }
+static inline int hrtick_rr_target(int prio, const struct cpumask *allowed,
+				   const struct cpumask *peers, int skip)
+{
+	return nr_cpu_ids;
+}
+static inline void hrtick_rr_update(int cpu, bool was_rr, bool rr) { }
 #endif	/* !CONFIG_SCHED_HRTICK */
 
 /*
@@ -1529,6 +1694,100 @@ static inline void update_queued_task_tick_dependency(struct task_struct *p,
 						      const struct cpumask *allowed) { }
 #endif
 
+/* Snapshot the other RR CPUs at this rank. The target rechecks its runner. */
+static bool rr_remaining_peers(struct cpumask *peers, int prio, int lost)
+{
+	const struct cpumask *level = cpu_sched_prio_mask[SCHED_LEVELS - 1 - prio];
+	int cpu;
+
+	if (!cpumask_and(peers, level, cpu_active_mask))
+		return false;
+	__cpumask_clear_cpu(lost, peers);
+#ifdef CONFIG_SCHED_HRTICK
+	if (hrtimer_highres_enabled())
+		return cpumask_and(peers, peers, &hrtick_rr_cpus);
+#endif
+	/* Without a high-resolution timer only stopped ticks need a kick. */
+	for_each_cpu(cpu, peers)
+		if (!tick_nohz_full_cpu(cpu) || !tick_peer_timesliced(cpu, prio))
+			__cpumask_clear_cpu(cpu, peers);
+	return !cpumask_empty(peers);
+}
+
+/*
+ * Losing an RR CPU can strand a global waiter even before the timer
+ * request reaches that CPU. Restore both the expiry and its tick fallback
+ * on a remaining eligible CPU. Two waiters can share a CPU but need
+ * distinct expiries. Return true if we retired a CPU from this pass.
+ * The bucket lock stabilizes affinity.
+ */
+static bool rr_retarget_waiter(struct task_struct *p, int prio, int lost,
+			       struct cpumask *peers)
+{
+	const struct cpumask *allowed = p->cpus_ptr;
+	int cpu, first;
+
+	if (!cpumask_test_cpu(lost, allowed))
+		return false;
+	first = cpumask_first_and(allowed, peers);
+	if (first >= nr_cpu_ids)
+		return false;
+
+	cpu = hrtick_rr_target(prio, allowed, peers, lost);
+	/* A full slice or a low-resolution configuration uses the tick. */
+	if (cpu >= nr_cpu_ids)
+		cpu = first;
+	if (tick_nohz_full_cpu(cpu))
+		tick_nohz_dep_set_cpu(cpu, TICK_DEP_BIT_SCHED);
+	__cpumask_clear_cpu(cpu, peers);
+	return true;
+}
+
+static noinline void rr_retarget(struct rq *rq, int prio)
+{
+	struct sched_run_queue *srq = rq_srq(rq);
+	struct srq_bucket *bucket = &srq->bucket[prio];
+	struct cpumask *peers = this_rq()->scratch_mask;
+	const struct cpumask *misses;
+	int cpu = cpu_of(rq);
+	struct task_struct *p;
+
+	lockdep_assert_rq_held(rq);
+	lockdep_assert_irqs_disabled();
+	/*
+	 * Publish the loss before checking for waiters, pairing with the
+	 * post-enqueue target search. cpu_prio() may already have been
+	 * reserved for a handoff, even when the old task was still running.
+	 */
+	smp_mb();
+	if (!test_bit(prio, srq->bitmap) || !srq_may_run(srq, prio, cpu) ||
+	    !rr_remaining_peers(peers, prio, cpu))
+		return;
+
+	guard(raw_spinlock)(&bucket->lock);
+	/* All RT waiters are in the ordered FIFO, including late arrivals. */
+	misses = bucket->has_misses ? bucket->misses : NULL;
+	if (misses && (cpumask_test_cpu(cpu, misses) || cpumask_subset(peers, misses)))
+		return;
+
+	list_for_each_entry(p, &bucket->fifo, pq_fifo) {
+		if (!rr_retarget_waiter(p, prio, cpu, peers))
+			continue;
+		if (cpumask_empty(peers) || (misses && cpumask_subset(peers, misses)))
+			break;
+	}
+}
+
+static inline void leave_rank(struct rq *rq, int prio, bool was_rr, struct task_struct *next)
+{
+	if (was_rr) {
+		if ((IS_ENABLED(CONFIG_SCHED_HRTICK) || tick_nohz_full_enabled()) &&
+		    (next->policy != SCHED_RR || task_sched_prio(next) != prio))
+			rr_retarget(rq, prio);
+		return;
+	}
+}
+
 static int srq_remote_target(const struct cpumask *allowed, int cpu, int limit);
 
 /*
@@ -1562,7 +1821,8 @@ static inline const struct cpumask *requeue_mask(struct task_struct *p)
  * FIFO task need never reschedule. IRQs off protect @p's lifetime.
  */
 static inline void notify_grq(struct task_struct *p,
-					const struct cpumask *allowed, int skip)
+					const struct cpumask *allowed, int skip,
+					struct task_struct *next)
 {
 	int cpu, prio;
 
@@ -1572,6 +1832,16 @@ static inline void notify_grq(struct task_struct *p,
 	if (prio < 0)
 		return;
 	update_queued_task_tick_dependency(p, allowed);
+	/*
+	 * At an ordinary RR rotation, schedule exit checks the local
+	 * slice. If the new runner could already compete on every CPU
+	 * allowed to the returnee, no CPU gained a new peer. A narrower
+	 * replacement can expose earlier expiries elsewhere.
+	 */
+	if (unlikely(prio < MIN_SCHED_NORMAL_PRIO) &&
+	    (!next || next->policy != SCHED_RR || task_sched_prio(next) != prio ||
+	     !cpumask_subset(allowed, next->cpus_ptr)))
+		hrtick_rr_queued(prio, allowed, skip);
 	/* A fresh wake (no excluded CPU) still needs the busy-rank scan. */
 	if (skip < 0 || unlikely(prio < MIN_SCHED_NORMAL_PRIO) || tick_nohz_full_enabled()) {
 		cpu = srq_remote_target(allowed, skip, SCHED_LEVELS - 1 - prio);
@@ -1597,7 +1867,7 @@ static inline void notify_grq(struct task_struct *p,
 static inline void notify_queued_task(struct task_struct *p)
 {
 	lockdep_assert_held(&p->pi_lock);
-	notify_grq(p, &p->cpus_mask, -1);
+	notify_grq(p, &p->cpus_mask, -1, NULL);
 }
 
 static void block_task(struct rq *rq, struct task_struct *p)
@@ -2300,11 +2570,14 @@ static void preempt_list_add_locked(struct task_struct *p, struct rq *rq)
 	ASSERT_EXCLUSIVE_WRITER(p->on_rq);
 	queue_preempt_locked(rq, p, prio);
 
-	if (rq->curr == rq->idle || outranks)
+	if (rq->curr == rq->idle || outranks) {
 		resched_curr(rq);
-	else
+	} else {
 		/* An equal RR peer may arrive after the local tick stopped. */
 		sched_update_tick_dependency(rq);
+		if (unlikely(prio < MIN_SCHED_NORMAL_PRIO))
+			hrtick_rr_peer(rq, prio);
+	}
 
 	/* Reserve the target before another waker chooses it. */
 	if (rq->online && outranks)
@@ -3799,6 +4072,8 @@ int sched_cgroup_fork(struct task_struct *p, struct kernel_clone_args *kargs)
 			    task_timesliced(parent) && !test_tsk_need_resched(parent) &&
 			    hrtick_enabled(rq))
 				hrtick_start(rq, parent->time_slice);
+			else if (unlikely(parent->policy == SCHED_RR))
+				hrtick_rr_publish(rq);
 #endif
 		}
 	}
@@ -4194,7 +4469,7 @@ static inline void finish_task(struct task_struct *prev, struct rq *rq)
 
 				if (kick_cpu < nr_cpu_ids)
 					kick_preempt_cpu(kick_cpu, true);
-				notify_grq(prev, allowed, cpu);
+				notify_grq(prev, allowed, cpu, rq->curr);
 			}
 		}
 	}
@@ -5530,7 +5805,7 @@ static noinline void migrate_preempt_task(struct task_struct *p, const int cpu)
 	srq_enqueue(&grq, p);
 	if (kick_cpu < nr_cpu_ids)
 		kick_preempt_cpu(kick_cpu, true);
-	notify_grq(p, allowed, cpu);
+	notify_grq(p, allowed, cpu, NULL);
 }
 
 static noinline void migrate_disallowed_task(struct task_struct *p, int cpu)
@@ -6439,7 +6714,10 @@ picked:
 
 		trace_sched_switch(preempt, prev, next, prev_state);
 
+		hrtick_rr_update(cpu, prev->policy == SCHED_RR, next->policy == SCHED_RR);
 		publish_next_rank(rq, cpu, next, service);
+		if (unlikely(prev->policy == SCHED_RR))
+			leave_rank(rq, task_sched_prio(prev), prev->policy == SCHED_RR, next);
 
 		/* Also unlocks the rq: */
 		rq = context_switch(rq, prev, next);
@@ -8906,6 +9184,7 @@ struct sched_change_ctx *sched_change_begin(struct task_struct *p, unsigned int 
 		.queued = task_on_rq_queued(p) || task_on_rq_preempt(p) ||
 			  task_on_rq_migrating(p),
 		.running = (p == rq->curr),
+		.was_rr = p->policy == SCHED_RR,
 	};
 
 	return ctx;
@@ -8923,9 +9202,20 @@ void sched_change_end(struct sched_change_ctx *ctx)
 
 	/* A detached GRQ task will be re-placed by __task_modify_unlock(). */
 	if (ctx->running) {
+		int limit = prio;
+#ifdef CONFIG_SCHED_HRTICK
+		bool rr = p->policy == SCHED_RR;
+
+		if (rr)
+			hrtick_rr_publish(rq);
+		hrtick_rr_update(cpu, ctx->was_rr, rr);
+		limit += rr;
+#endif
+
 		if (update_sched_cpu_prio(cpu, prio))
 			smp_mb__after_atomic(); /* Publish the rank before testing the GRQ. */
-		if (!is_preempt_list_empty(cpu) || srq_has_below(cpu, prio))
+		leave_rank(rq, ctx->rank, ctx->was_rr, p);
+		if (!is_preempt_list_empty(cpu) || srq_has_below(cpu, limit))
 			resched_curr(rq);
 		sched_update_tick_dependency(rq);
 	} else if (task_on_rq_preempt(p)) {
@@ -8939,6 +9229,7 @@ void sched_change_end(struct sched_change_ctx *ctx)
 			resched_curr(rq);
 		} else {
 			sched_update_tick_dependency(rq);
+			hrtick_rr_peer(rq, prio);
 		}
 	}
 }
