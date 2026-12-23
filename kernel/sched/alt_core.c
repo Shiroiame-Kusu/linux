@@ -4516,6 +4516,7 @@ static inline void finish_task(struct task_struct *prev, struct rq *rq)
 	 */
 	if (prev != rq->idle && !rq->block) {
 		int cpu = cpu_of(rq);
+		int prio = task_sched_prio(prev);
 		bool head = rt_task(prev) && !rq->yielded;
 
 		WARN_ON_ONCE(READ_ONCE(prev->__sched_prio) != -1);
@@ -4529,14 +4530,13 @@ static inline void finish_task(struct task_struct *prev, struct rq *rq)
 			WRITE_ONCE(prev->__sched_prio, -1);
 			WRITE_ONCE(prev->on_rq, TASK_ON_RQ_PREEMPT);
 			ASSERT_EXCLUSIVE_WRITER(prev->on_rq);
-			__queue_preempt_locked(rq, prev, task_sched_prio(prev));
+			__queue_preempt_locked(rq, prev, prio);
 		} else {
 			struct rq *trq;
 			struct sched_run_queue *srq = rq_srq(rq);
 			int kick_cpu;
 
-			trq = __wakeup_rq_trylock(prev, task_sched_prio(prev),
-						  cpu, &kick_cpu);
+			trq = __wakeup_rq_trylock(prev, prio, cpu, &kick_cpu);
 			if (trq && !preempt_handoff_ok(prev, trq)) {
 				raw_spin_unlock(&trq->lock);
 				trq = NULL;
