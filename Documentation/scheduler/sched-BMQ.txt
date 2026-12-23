@@ -6,6 +6,13 @@ slice is 1,048,576 ns. A task that sleeps carries its unused time into its
 next run. The regular scheduler tick checks expiry. A high-resolution
 timer can handle a shorter remaining slice when another task is waiting.
 The timer decision includes peers returning to the queue after a switch.
+
+If a slice will expire before the next tick, the local tick can arm
+the timer for the remaining CPU time when a local FIFO holds a waiter
+of equal or higher rank. This limits the effect of tick timing on
+waiters tied to this CPU. The tick ignores global waiters for this
+decision so one waiter cannot trigger timers on several CPUs.
+
 For RR, a lower-ranked local resident alone does not justify a timer.
 If a peer wakes or changes to the same rank later, the running CPU can
 arm the timer for the remaining CPU time. This also applies to eligible
@@ -75,7 +82,8 @@ head or tail takes constant time. Returning an older turn can require a
 walk of the RT rank. Local RT queues preserve the same order.
 
 A CPU that exhausted a FIFO with no eligible task may skip that FIFO
-on subsequent picks. Idle CPUs also exclude known misses when
+on subsequent picks. At idle entry it can also skip locking that FIFO
+when no remote CPU needs a kick. Idle CPUs exclude known misses when
 looking for a remote CPU to kick. A complete scan can record other
 candidate CPUs excluded by every task's affinity, even if those
 CPUs have stayed idle since enqueue. A temporary
@@ -88,9 +96,10 @@ RT insertion preserves complete misses on CPUs the new task excludes.
 During an RR handoff the scheduler can skip the rest of the FIFO once
 all remaining peers have complete misses.
 
-A successful pick can also record the end of a prefix the CPU found
-ineligible. Removing that boundary or inserting an RT waiter
-invalidates it. Affinity changes detach and republish queued tasks.
+When a CPU finds an eligible waiter, it can record the end of the
+ineligible prefix even if a local peer wins the tie. Removing that
+boundary or inserting an RT waiter invalidates it. Affinity changes
+detach and republish queued tasks.
 
 Local ingress uses preempt_list. A pinned or migration-disabled waiter
 can reside in a per-CPU priority FIFO under the runqueue lock. Selecting
