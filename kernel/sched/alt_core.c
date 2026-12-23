@@ -3018,18 +3018,8 @@ void wake_up_if_idle(int cpu)
 	}
 }
 
-extern struct static_key_false sched_asym_cpucapacity;
-
-static __always_inline bool sched_asym_cpucap_active(void)
-{
-	return static_branch_unlikely(&sched_asym_cpucapacity);
-}
-
 bool cpus_equal_capacity(int this_cpu, int that_cpu)
 {
-	if (!sched_asym_cpucap_active())
-		return true;
-
 	if (this_cpu == that_cpu)
 		return true;
 

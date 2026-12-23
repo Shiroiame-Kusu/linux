@@ -413,6 +413,15 @@ static inline void sched_init_cpu_topology(void)
 			if (sched_hw_cpu_type(cpu) == CPU_TOPOLOGY_PCORE)
 				cpumask_set_cpu(cpu, sched_pcore_mask);
 
+	/* Use normalized hardware capacity where core types are unavailable. */
+	if (sched_auto_topology && cpumask_empty(sched_pcore_mask)) {
+		for_each_possible_cpu(cpu)
+			if (arch_scale_cpu_capacity(cpu) == SCHED_CAPACITY_SCALE)
+				cpumask_set_cpu(cpu, sched_pcore_mask);
+		if (cpumask_equal(sched_pcore_mask, cpu_possible_mask))
+			cpumask_clear(sched_pcore_mask);
+	}
+
 #ifdef CONFIG_SCHED_SMT
 	if (!cpumask_empty(&sched_smt_mask)) {
 		printk(KERN_INFO "sched: (smt) mask : 0x%08lx\n", sched_smt_mask.bits[0]);
