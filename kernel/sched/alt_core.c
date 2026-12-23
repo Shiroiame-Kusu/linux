@@ -5139,6 +5139,31 @@ static inline void alt_rt_watchdog(struct task_struct *p)
 #endif
 }
 
+/*
+ * A fully deboosted, pinned ordinary task cannot change rank or move on
+ * expiry. With no eligible peer there is no service turn to count either.
+ * Leave every pending pick, migration and hotplug callback to __schedule().
+ */
+static inline bool can_renew_in_place(struct rq *rq, struct task_struct *p)
+{
+	int cpu = cpu_of(rq);
+
+	if (p->nr_cpus_allowed != 1 || p->boost_prio != MAX_PRIORITY_ADJ ||
+	    !fair_policy(p->policy) || test_tsk_need_resched(p) ||
+	    !is_preempt_list_empty(cpu) || srq_has_queued(cpu))
+		return false;
+	if (unlikely(!rq->online || !cpu_active(cpu) || rq->balance_callback ||
+		     !cpumask_test_cpu(cpu, p->cpus_ptr) || is_migration_disabled(p) ||
+		     READ_ONCE(p->migration_pending) || READ_ONCE(p->__state) != TASK_RUNNING))
+		return false;
+#ifdef CONFIG_SCHED_HRTICK
+	/* A short slice can retain its timer after the last peer leaves. */
+	if (hrtimer_is_queued(&rq->hrtick_timer))
+		return false;
+#endif
+	return true;
+}
+
 /* This manages tasks that have run out of timeslice during a scheduler_tick */
 static inline void scheduler_task_tick(struct rq *rq)
 {
@@ -5167,9 +5192,19 @@ static inline void scheduler_task_tick(struct rq *rq)
 		return;
 	}
 	/* The 1 Hz offloaded tick runs on a housekeeping CPU. */
-	if (cpu_of(rq) == smp_processor_id() ||
-	    !is_preempt_list_empty(cpu_of(rq)) || srq_has_queued(cpu_of(rq)))
-		resched_curr(rq);
+	if (cpu_of(rq) != smp_processor_id()) {
+		if (!is_preempt_list_empty(cpu_of(rq)) || srq_has_queued(cpu_of(rq)))
+			resched_curr(rq);
+		return;
+	}
+	if (can_renew_in_place(rq, p)) {
+		rq->fair_runtime = 0;
+		p->time_slice = sysctl_sched_base_slice;
+		sched_task_renew(p, rq);
+		sched_update_tick_dependency(rq);
+		return;
+	}
+	resched_curr(rq);
 }
 
 static u64 cpu_resched_latency(struct rq *rq)
