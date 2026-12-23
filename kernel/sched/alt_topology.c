@@ -62,105 +62,113 @@ enum cpu_topo_type {
 static DEFINE_PER_CPU_READ_MOSTLY(enum cpu_topo_type, sched_cpu_topo);
 static bool sched_auto_topology __ro_after_init;
 
+#ifdef CONFIG_SCHED_SMT
+/*
+ * A sibling can change our full/partial idle classification without our
+ * rq lock. Serialize those changes with the generic idle bit under one
+ * lock per core, always inside the caller's rq lock. Never acquire a
+ * sibling rq lock here.
+ */
+static DEFINE_PER_CPU_SHARED_ALIGNED(raw_spinlock_t, smt_idle_lock);
+static DEFINE_PER_CPU_READ_MOSTLY(raw_spinlock_t *, smt_idle_lockp);
+
+/*
+ * Set up the pointer before publishing this CPU's class. A hotplugged
+ * CPU inherits the lock of an active sibling. Even if the first sibling
+ * goes offline, its per-CPU storage and the other pointers stay valid.
+ */
+static void sched_init_smt_lock(int cpu)
+{
+	int i;
+
+	for_each_cpu_and(i, cpu_smt_mask(cpu), cpu_active_mask) {
+		if (i != cpu && per_cpu(smt_idle_lockp, i)) {
+			per_cpu(smt_idle_lockp, cpu) = per_cpu(smt_idle_lockp, i);
+			return;
+		}
+	}
+	per_cpu(smt_idle_lockp, cpu) = per_cpu_ptr(&smt_idle_lock, cpu);
+}
+
+static inline bool sched_siblings_idle(int cpu)
+{
+	int i;
+
+	for_each_cpu_and(i, cpu_smt_mask(cpu), cpu_active_mask)
+		if (i != cpu && !cpumask_test_cpu(i, sched_idle_mask))
+			return false;
+	return true;
+}
+
+/*
+ * Only the last sibling entering idle or the first leaving it moves
+ * the other idle siblings. Keep each in its own configured core class.
+ * Other cores update the same masks, so retain the per-bit atomics and
+ * the level publication/retirement barriers.
+ */
+static void sched_update_smt_idle(int cpu, int level, bool idle)
+{
+	bool full;
+	int i;
+
+	guard(raw_spinlock)(per_cpu(smt_idle_lockp, cpu));
+	full = idle ? sched_siblings_idle(cpu) :
+		      cpumask_test_cpu(cpu, cpu_sched_prio_mask[level]);
+	if (full) {
+		for_each_cpu_and(i, cpu_smt_mask(cpu), cpu_active_mask) {
+			int base;
+
+			if (i == cpu || !cpumask_test_cpu(i, sched_idle_mask))
+				continue;
+			base = per_cpu(sched_cpu_topo, i) - CPU_TOPOLOGY_UCORE_SMT;
+			if (base < 0)
+				continue;
+			sched_prio_level_join(i, idle ? base : base + 3);
+			sched_prio_level_leave(i, idle ? base + 3 : base);
+		}
+	} else {
+		level += 3;
+	}
+
+	if (idle) {
+		sched_prio_level_join(cpu, level);
+		sched_prio_level_join(cpu, SCHED_IDLE_LEVEL);
+	} else {
+		sched_prio_level_leave(cpu, level);
+		sched_prio_level_leave(cpu, SCHED_IDLE_LEVEL);
+	}
+}
+#endif
+
 static __always_inline void sched_set_idle_mask(const unsigned int cpu)
 {
 	int topo = READ_ONCE(per_cpu(sched_cpu_topo, cpu));
 
-	switch (topo) {
-	case CPU_TOPOLOGY_DEFAULT:
-		break;
-	case CPU_TOPOLOGY_UCORE:
-	case CPU_TOPOLOGY_PCORE:
-	case CPU_TOPOLOGY_ECORE:
-		topo--;
-		sched_prio_level_join(cpu, topo);
-		break;
 #ifdef CONFIG_SCHED_SMT
-	case CPU_TOPOLOGY_UCORE_SMT:
-	case CPU_TOPOLOGY_PCORE_SMT:
-	case CPU_TOPOLOGY_ECORE_SMT: {
-		/*
-		 * cpu_sched_prio_mask[] is updated concurrently by other CPUs'
-		 * idle transitions under only their own rq->lock. Whole-mask
-		 * cpumask_or()/cpumask_andnot() are plain read-modify-writes
-		 * and lose remote cores' bits; only per-bit atomics are safe
-		 * here, with the level bits kept by the publish/retire
-		 * protocol (see sched_prio_level_publish()). The group-idle
-		 * classification itself may still go momentarily stale (it is
-		 * advisory and self-heals on the next transition), but bits
-		 * of unrelated cores must not.
-		 */
-		const struct cpumask *smt_mask = cpu_smt_mask(cpu);
-		int i;
-
-		topo -= CPU_TOPOLOGY_UCORE_SMT;
-		if (cpumask_intersects(smt_mask, sched_idle_mask)) {
-			for_each_cpu(i, smt_mask)
-				cpumask_set_cpu(i, cpu_sched_prio_mask[topo]);
-			sched_prio_level_publish(topo);
-
-			topo += 3;
-			for_each_cpu(i, smt_mask)
-				cpumask_clear_cpu(i, cpu_sched_prio_mask[topo]);
-			sched_prio_level_retire(topo);
-		} else {
-			topo += 3;
-			sched_prio_level_join(cpu, topo);
-		}
-		break;
+	if (topo >= CPU_TOPOLOGY_UCORE_SMT) {
+		sched_update_smt_idle(cpu, topo - CPU_TOPOLOGY_UCORE_SMT, true);
+		return;
 	}
 #endif
-	}
-
-	sched_prio_level_join(cpu, SCHED_LEVELS - 1 - IDLE_TASK_SCHED_PRIO);
+	if (topo >= CPU_TOPOLOGY_UCORE && topo <= CPU_TOPOLOGY_ECORE)
+		sched_prio_level_join(cpu, topo - 1);
+	sched_prio_level_join(cpu, SCHED_IDLE_LEVEL);
 }
 
 static __always_inline void sched_clear_idle_mask(const unsigned int cpu)
 {
 	int topo = READ_ONCE(per_cpu(sched_cpu_topo, cpu));
 
-	switch (topo) {
-	case CPU_TOPOLOGY_DEFAULT:
-		break;
-	case CPU_TOPOLOGY_UCORE:
-	case CPU_TOPOLOGY_PCORE:
-	case CPU_TOPOLOGY_ECORE:
-		topo--;
-		sched_prio_level_leave(cpu, topo);
-		break;
 #ifdef CONFIG_SCHED_SMT
-	case CPU_TOPOLOGY_UCORE_SMT:
-	case CPU_TOPOLOGY_PCORE_SMT:
-	case CPU_TOPOLOGY_ECORE_SMT: {
-		/* Per-bit atomics: see the comment in sched_set_idle_mask(). */
-		const struct cpumask *smt_mask = cpu_smt_mask(cpu);
-		int i;
-
-		topo -= CPU_TOPOLOGY_UCORE_SMT;
-		if (cpumask_test_cpu(cpu, cpu_sched_prio_mask[topo])) {
-			for_each_cpu(i, smt_mask)
-				cpumask_clear_cpu(i, cpu_sched_prio_mask[topo]);
-			sched_prio_level_retire(topo);
-
-			topo += 3;
-			for_each_cpu(i, smt_mask) {
-				if (i == cpu)
-					cpumask_clear_cpu(i, cpu_sched_prio_mask[topo]);
-				else
-					cpumask_set_cpu(i, cpu_sched_prio_mask[topo]);
-			}
-			sched_prio_level_publish(topo);
-		} else {
-			topo += 3;
-			sched_prio_level_leave(cpu, topo);
-		}
+	if (topo >= CPU_TOPOLOGY_UCORE_SMT) {
+		sched_update_smt_idle(cpu, topo - CPU_TOPOLOGY_UCORE_SMT, false);
+		return;
 	}
 #endif
-	}
-
-	sched_prio_level_leave(cpu, SCHED_LEVELS - 1 - IDLE_TASK_SCHED_PRIO);
+	if (topo >= CPU_TOPOLOGY_UCORE && topo <= CPU_TOPOLOGY_ECORE)
+		sched_prio_level_leave(cpu, topo - 1);
+	sched_prio_level_leave(cpu, SCHED_IDLE_LEVEL);
 }
-
 
 /*
  * Slice-expiry promotion: the idle level @cpu would sit at once @p left it,
@@ -218,8 +226,7 @@ static __always_inline int sched_cpu_promote_level(const int cpu, struct task_st
 
 #ifdef CONFIG_SCHED_SMT
 	/* As sched_set_idle_mask() would file @cpu: with no sibling idle, half. */
-	if (topo > CPU_TOPOLOGY_NONE &&
-	    !cpumask_intersects(cpu_smt_mask(cpu), sched_idle_mask))
+	if (topo > CPU_TOPOLOGY_NONE && !sched_siblings_idle(cpu))
 		level += 3;
 #endif
 
@@ -273,6 +280,9 @@ static inline void sched_init_topology_early(void)
 		cpumask_var_t *tmp = per_cpu(cpu_affinity_masks, cpu);
 		int i;
 
+#ifdef CONFIG_SCHED_SMT
+		raw_spin_lock_init(per_cpu_ptr(&smt_idle_lock, cpu));
+#endif
 		for (i = 0; i < NR_CPU_AFFINITY_LEVELS; i++)
 			zalloc_cpumask_var_node(&tmp[i], GFP_KERNEL | __GFP_NOFAIL,
 						cpu_to_node(cpu));
@@ -302,16 +312,9 @@ static enum cpu_topo_type sched_hw_cpu_type(int cpu)
 	return CPU_TOPOLOGY_DEFAULT;
 }
 
-/*
- * A CPU first brought up after sched_init_smp() still has its all-possible
- * ring. Refresh its class before publishing its rq and the LLC identifier
- * shared with its siblings. The rings themselves stay immutable at runtime.
- */
-static void sched_refresh_cpu_topology(int cpu)
+static enum cpu_topo_type sched_active_cpu_type(int cpu)
 {
 	enum cpu_topo_type topo = sched_hw_cpu_type(cpu);
-	const struct cpumask *llc = cpu_coregroup_mask(cpu);
-	int first = cpumask_first(llc);
 
 	if (topo == CPU_TOPOLOGY_DEFAULT) {
 		if (cpumask_test_cpu(cpu, sched_ucore_mask))
@@ -322,13 +325,71 @@ static void sched_refresh_cpu_topology(int cpu)
 			topo = CPU_TOPOLOGY_ECORE;
 	}
 #ifdef CONFIG_SCHED_SMT
-	if (cpumask_weight(cpu_smt_mask(cpu)) > 1) {
+	/* The arch sibling mask can still contain a departing CPU. */
+	if (cpumask_weight_and(cpu_smt_mask(cpu), cpu_active_mask) > 1) {
 		if (topo == CPU_TOPOLOGY_DEFAULT)
 			topo = CPU_TOPOLOGY_PCORE;
 		topo += CPU_TOPOLOGY_NONE;
 	}
 #endif
+	return topo;
+}
+
+/*
+ * Hotplug changes the idle class of the surviving sibling too. Serialize
+ * with its idle transitions without temporarily hiding an idle CPU from
+ * the enqueue handshake. Only the six topology levels change here.
+ */
+static void sched_refresh_cpu_class(int cpu)
+{
+	enum cpu_topo_type topo = sched_active_cpu_type(cpu);
+	struct rq *rq = cpu_rq(cpu);
+	int level = -1, i;
+
+	guard(raw_spinlock_irqsave)(&rq->lock);
+#ifdef CONFIG_SCHED_SMT
+	guard(raw_spinlock)(per_cpu(smt_idle_lockp, cpu));
+#endif
 	WRITE_ONCE(per_cpu(sched_cpu_topo, cpu), topo);
+	if (rq->online && READ_ONCE(cpu_prio(cpu)) == IDLE_TASK_SCHED_PRIO) {
+		level = (topo & CPU_TOPOLOGY_MASK) - 1;
+#ifdef CONFIG_SCHED_SMT
+		if (topo > CPU_TOPOLOGY_NONE && !sched_siblings_idle(cpu))
+			level += 3;
+#endif
+		if (level >= 0)
+			sched_prio_level_join(cpu, level);
+	}
+	for (i = 0; i < 6; i++)
+		if (i != level && cpumask_test_cpu(cpu, cpu_sched_prio_mask[i]))
+			sched_prio_level_leave(cpu, i);
+}
+
+static void sched_refresh_siblings(int cpu)
+{
+#ifdef CONFIG_SCHED_SMT
+	int i;
+
+	for_each_cpu_and(i, cpu_smt_mask(cpu), cpu_active_mask)
+		if (i != cpu)
+			sched_refresh_cpu_class(i);
+#endif
+}
+
+/*
+ * A CPU first brought up after sched_init_smp() still has its all-possible
+ * ring. Refresh its class before publishing its rq and the LLC identifier
+ * shared with its siblings. The rings themselves stay immutable at runtime.
+ */
+static void sched_refresh_cpu_topology(int cpu)
+{
+	const struct cpumask *llc = cpu_coregroup_mask(cpu);
+	int first = cpumask_first(llc);
+
+#ifdef CONFIG_SCHED_SMT
+	sched_init_smt_lock(cpu);
+#endif
+	sched_refresh_cpu_class(cpu);
 	WRITE_ONCE(per_cpu(sd_llc_id, cpu), first);
 	if (sched_smp_initialized) {
 		int i;
@@ -437,4 +498,14 @@ static inline void sched_init_topology(void)
 				 (cpu_topo > CPU_TOPOLOGY_MASK) ? "(smt)" : "",
 				 per_cpu(sd_llc_id, cpu));
 	}
+#ifdef CONFIG_SCHED_SMT
+	/*
+	 * A sibling still in the default class could change its idle bit
+	 * without the core lock while we classified the first thread.
+	 * Reconcile once every online sibling uses the shared lock.
+	 */
+	for_each_online_cpu(cpu)
+		if (per_cpu(sched_cpu_topo, cpu) >= CPU_TOPOLOGY_UCORE_SMT)
+			sched_refresh_cpu_class(cpu);
+#endif
 }

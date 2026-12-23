@@ -165,14 +165,15 @@ DECLARE_BITMAP(cpu_sched_prio_bitmap, SCHED_LEVELS)		____cacheline_aligned_in_sm
 
 /*
  * cpu_sched_prio_bitmap has a bit per populated cpu_sched_prio_mask[] level,
- * and wakeup placement only visits levels whose bit is set. Each CPU updates
- * masks and bits under nothing but its own rq->lock, so a level one CPU
- * empties while another joins it must not end up with its bit clear: the
- * joiner would be invisible to placement until some other CPU happened to
- * enter the level. Clearing the bit after a plain emptiness check allowed
- * exactly that. Both sides now store, then load the other side's word, with a
- * full barrier in between (store-buffering shape), so at least one of them
- * observes the other:
+ * and wakeup placement only visits levels whose bit is set. Each CPU's
+ * transitions hold its rq lock. SMT idle transitions also hold the core
+ * lock and can move siblings between topology levels. Different cores
+ * still update the same masks concurrently.
+ *
+ * Clearing a level bit after a plain emptiness check could hide a CPU
+ * joining that level until the next join. Both sides now store, then load
+ * the other side's word, with a full barrier in between (store-buffering
+ * shape), so at least one of them observes the other:
  *
  *   join:  set mask bit;   mb; set level bit if it reads clear
  *   leave: clear mask bit; if the mask reads empty: clear level bit;
@@ -7501,8 +7502,10 @@ int sched_cpu_activate(unsigned int cpu)
 	 * 2) At runtime, if cpuset_cpu_active() fails to rebuild the
 	 *    domains.
 	 */
-	if (sched_smp_initialized)
+	if (sched_smp_initialized) {
 		sched_refresh_cpu_topology(cpu);
+		sched_refresh_siblings(cpu);
+	}
 	sched_set_rq_online(rq, cpu);
 
 	/*
@@ -7549,6 +7552,8 @@ int sched_cpu_deactivate(unsigned int cpu)
 	if (!sched_smp_initialized)
 		return 0;
 
+	sched_refresh_cpu_class(cpu);
+	sched_refresh_siblings(cpu);
 	cpuset_cpu_inactive(cpu);
 
 	return 0;
