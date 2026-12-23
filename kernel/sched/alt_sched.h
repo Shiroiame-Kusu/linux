@@ -226,7 +226,7 @@ struct rq {
 	u64 prev_steal_time_rq;
 #endif /* CONFIG_PARAVIRT_TIME_ACCOUNTING */
 
-	/* Last eight completed load blocks, newest in the high bit. */
+	/* Busy fraction of completed load blocks, weighted by recency. */
 	u8 load_history;
 	u8 load_util;	/* Published history, zero while idle */
 	u32 load_block;	/* Busy nanoseconds in the current block */
@@ -286,6 +286,11 @@ struct rq {
 };
 
 extern unsigned int sysctl_sched_base_slice;
+
+/* Eight successive full blocks replace the entire utilization history. */
+#define RQ_LOAD_BLOCK_SHIFT	17
+#define RQ_LOAD_BLOCK_NS	(1U << RQ_LOAD_BLOCK_SHIFT)
+#define RQ_LOAD_WINDOW_NS	(RQ_LOAD_BLOCK_NS * BITS_PER_BYTE)
 
 extern unsigned long rq_load_util(struct rq *rq, unsigned long max);
 

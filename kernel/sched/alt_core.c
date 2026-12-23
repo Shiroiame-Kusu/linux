@@ -509,14 +509,12 @@ static inline void update_curr(struct rq *rq, struct task_struct *p)
 	p->last_ran = rq->clock_task;
 }
 
-#define RQ_LOAD_BLOCK_SHIFT	17
-#define RQ_LOAD_BLOCK_NS	(1U << RQ_LOAD_BLOCK_SHIFT)
 #define RQ_LOAD_BLOCK_MASK	(RQ_LOAD_BLOCK_NS - 1)
 
 /*
  * Account [load_stamp, clock) under rq->lock, before changing rq->curr
- * on every idle transition. Each completed block contributes one bit,
- * set if busy for at least half the block, weighted by recency.
+ * on every idle transition. Give the completed block half the weight.
+ * A partial block contributes its busy fraction instead of a binary vote.
  */
 static inline void rq_load_update(struct rq *rq, bool active)
 {
@@ -525,16 +523,16 @@ static inline void rq_load_update(struct rq *rq, bool active)
 	bool busy = rq->curr != rq->idle;
 
 	if (blocks) {
-		unsigned int history = rq->load_history >> 1;
+		unsigned int history;
 		unsigned int runtime = rq->load_block;
 
-		/* Finish the partial block, then shift in any whole blocks. */
-		if (busy) {
+		if (busy)
 			runtime += RQ_LOAD_BLOCK_NS - (stamp & RQ_LOAD_BLOCK_MASK);
+		/* Scale to [0, 256]. Whole blocks retain the old shift result. */
+		history = (rq->load_history +
+			   (runtime >> (RQ_LOAD_BLOCK_SHIFT - BITS_PER_BYTE))) >> 1;
+		if (busy)
 			history |= U8_MAX << BITS_PER_BYTE;
-		}
-		if (runtime >= RQ_LOAD_BLOCK_NS / 2)
-			history |= BIT(BITS_PER_BYTE - 1);
 		rq->load_history = history >> min_t(u64, blocks - 1, BITS_PER_BYTE);
 		rq->load_block = busy ? now & RQ_LOAD_BLOCK_MASK : 0;
 	} else if (busy) {
