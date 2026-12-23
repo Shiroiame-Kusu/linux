@@ -6238,7 +6238,11 @@ static struct task_struct *srq_first_allowed(struct sched_run_queue *srq, int id
 	return NULL;
 }
 
-/* Never pass a contended higher rank, or a contended RT peer. */
+/*
+ * Only ordinary peers can defer a contended pick to a service turn.
+ * SCHED_IDLE never accrues that budget, so repeatedly skipping its
+ * rank can starve a global waiter behind local work.
+ */
 static noinline struct task_struct *
 pick_grq_from(struct rq *rq, int idx, int limit, bool rotate,
 	      const struct task_struct *peer)
@@ -6252,7 +6256,8 @@ pick_grq_from(struct rq *rq, int idx, int limit, bool rotate,
 		bool migrated;
 
 		if (!raw_spin_trylock(lock)) {
-			if (!rotate && !rq->block && idx >= MIN_SCHED_NORMAL_PRIO &&
+			if (!rotate && !rq->block &&
+			    idx >= MIN_SCHED_NORMAL_PRIO && idx < USER_IDLE_SCHED_PRIO &&
 			    idx >= task_sched_prio(rq->curr))
 				break;
 			raw_spin_lock(lock);
