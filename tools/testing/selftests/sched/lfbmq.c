@@ -2,8 +2,10 @@
 /*
  * Exercise LFBMQ's local and global queues with runnable, bounded workers.
  * Use taskset to choose the control CPU and two otherwise quiet test CPUs.
+ * Set LFBMQ_TEST_GRQ=1 to stress concurrent picks and affinity changes.
  */
 #define _GNU_SOURCE
+#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -30,6 +32,7 @@ static struct {
 	atomic_int turns[2];
 	int64_t yield_cpu[2];
 	long switches[2];
+	atomic_int round, ack[MAX_WORKERS];
 } *shared;
 
 static int64_t now(clockid_t clock)
@@ -329,8 +332,163 @@ static void blocking_service(void)
 			 "lower BATCH rank runs during blocking handoffs\n");
 }
 
+/*
+ * Race short blocking waits against wakeups and changes between a single
+ * CPU and a shared mask. Every request needs its own acknowledgment.
+ * This stresses ownership changes without any scheduler instrumentation.
+ */
+static void moving_waiter(void)
+{
+	const int rounds = 2048;
+	int request[2], reply[2], i;
+	int64_t end = now(CLOCK_MONOTONIC) + 5000 * NS_PER_MS;
+	struct pollfd ack;
+	pid_t pid;
+	char byte;
+
+	if (pipe(request) || pipe(reply))
+		ksft_exit_fail_perror("pipe");
+	pid = fork();
+	if (pid < 0)
+		ksft_exit_fail_perror("fork");
+	if (!pid) {
+		close(request[1]);
+		close(reply[0]);
+		for (i = 0; i < rounds; i++) {
+			if (read(request[0], &byte, 1) != 1 ||
+			    (!(i & 1) && sched_getcpu() != cpus[1 + ((i >> 1) & 1)]) ||
+			    write(reply[1], &byte, 1) != 1)
+				_exit(KSFT_FAIL);
+		}
+		_exit(KSFT_PASS);
+	}
+	close(request[0]);
+	close(reply[1]);
+	ack = (struct pollfd){ .fd = reply[0], .events = POLLIN };
+	for (i = 0; i < rounds && now(CLOCK_MONOTONIC) < end; i++) {
+		cpu_set_t mask;
+		char seq = i;
+
+		CPU_ZERO(&mask);
+		CPU_SET(cpus[1 + ((i >> 1) & 1)], &mask);
+		if (i & 1) {
+			CPU_SET(cpus[1], &mask);
+			CPU_SET(cpus[2], &mask);
+		}
+		if (sched_setaffinity(pid, sizeof(mask), &mask) ||
+		    write(request[1], &seq, 1) != 1 || poll(&ack, 1, 1000) != 1 ||
+		    read(reply[0], &byte, 1) != 1 || byte != seq)
+			break;
+	}
+	close(request[1]);
+	close(reply[0]);
+	ksft_test_result(wait_worker(pid, end) == KSFT_PASS && i == rounds,
+			 "blocking wakes across changing CPU masks (%d/%d)\n", i, rounds);
+}
+
+#define GRQ_ROUNDS 64
+
+/* Alternate a fully movable rank with a changing set of pinned competitors. */
+static void grq_mask(cpu_set_t *mask, int index, int round)
+{
+	int role = (index + round / 2) % 4;
+
+	CPU_ZERO(mask);
+	if ((round & 1) || role >= 2) {
+		CPU_SET(cpus[1], mask);
+		CPU_SET(cpus[2], mask);
+	} else {
+		CPU_SET(cpus[1 + role], mask);
+	}
+}
+
+static void grq_worker(int index, int64_t end)
+{
+	int seen = 0;
+
+	if (pin(cpus[1], true) || sched_yield())
+		_exit(KSFT_FAIL);
+	shared->ready++;
+	while (seen < GRQ_ROUNDS) {
+		int round = shared->round;
+		cpu_set_t mask;
+		int cpu;
+
+		/* Race both ordinary expiries and explicit yields against removal. */
+		if (now(CLOCK_MONOTONIC) >= end || round < 0)
+			_exit(KSFT_FAIL);
+		if (round == seen) {
+			if ((seen & 2) && sched_yield())
+				_exit(KSFT_FAIL);
+			continue;
+		}
+		grq_mask(&mask, index, round);
+		cpu = sched_getcpu();
+		if (round != seen + 1 || cpu < 0 || !CPU_ISSET(cpu, &mask) ||
+		    atomic_fetch_add(&shared->ack[index], 1) != seen)
+			_exit(KSFT_FAIL);
+		seen++;
+	}
+	_exit(KSFT_PASS);
+}
+
+/*
+ * Keep all workers runnable while their masks change. Publish the round
+ * only once every setter has returned. No mask can change again before
+ * every worker acknowledges exactly once on an allowed CPU.
+ */
+static void grq_handoffs(void)
+{
+	int64_t end = now(CLOCK_MONOTONIC) + 8000 * NS_PER_MS;
+	int i, n, rounds = 0;
+	pid_t pids[MAX_WORKERS];
+	bool ok = true;
+
+	memset(shared, 0, sizeof(*shared));
+	for (n = 0; n < MAX_WORKERS; n++) {
+		pids[n] = fork();
+		if (pids[n] < 0)
+			goto out;
+		if (!pids[n])
+			grq_worker(n, end);
+	}
+	while (shared->ready != n) {
+		if (now(CLOCK_MONOTONIC) >= end)
+			goto out;
+		usleep(100);
+	}
+	while (rounds < GRQ_ROUNDS) {
+		for (i = 0; i < n; i++) {
+			cpu_set_t mask;
+
+			grq_mask(&mask, i, rounds + 1);
+			if (sched_setaffinity(pids[i], sizeof(mask), &mask))
+				goto out;
+		}
+		shared->round = rounds + 1;
+		for (i = 0; i < n; i++) {
+			while (shared->ack[i] != rounds + 1) {
+				if (now(CLOCK_MONOTONIC) >= end)
+					goto out;
+				usleep(100);
+			}
+		}
+		rounds++;
+	}
+out:
+	shared->round = -1;
+	for (i = 0; i < n; i++)
+		if (wait_worker(pids[i], end) != KSFT_PASS)
+			ok = false;
+	ksft_test_result(ok && rounds == GRQ_ROUNDS,
+			 "concurrent GRQ picks and affinity changes (%d workers, %d/%d rounds)\n",
+			 n, rounds, GRQ_ROUNDS);
+}
+
 int main(void)
 {
+	const char *grq = getenv("LFBMQ_TEST_GRQ");
+	bool stress = grq && !strcmp(grq, "1");
 	cpu_set_t mask;
 	int i, n = 0;
 	FILE *f;
@@ -359,7 +517,7 @@ int main(void)
 	if (shared == MAP_FAILED)
 		ksft_exit_fail_perror("mmap");
 
-	ksft_set_plan(6);
+	ksft_set_plan(7 + stress);
 	ksft_print_msg("control CPU %d, test CPUs %d and %d\n",
 		       cpus[0], cpus[1], cpus[2]);
 	run(NORMAL, "nice +19 worker among pinned peers");
@@ -368,5 +526,8 @@ int main(void)
 	run(RUNNABLE, "runnable count includes pinned waiters");
 	run(YIELD_PAIR, "pinned SCHED_IDLE peers switch on yield");
 	blocking_service();
+	moving_waiter();
+	if (stress)
+		grq_handoffs();
 	ksft_finished();
 }
