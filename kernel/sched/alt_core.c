@@ -6114,7 +6114,8 @@ static bool wakeup_srq_task(int cpu, bool check_local)
 		/* A weaker rank cannot preempt a CPU the stronger one could not. */
 		if (!check_local && !remote)
 			break;
-		if (kick_cpu < nr_cpu_ids && !srq_may_run(srq, idx, cpu))
+		/* An empty FIFO may still need to retire a late bitmap announcement. */
+		if (!remote && !srq_may_run(srq, idx, cpu) && !list_empty(&bucket->fifo))
 			continue;
 
 		raw_spin_lock(&bucket->lock);
