@@ -17,6 +17,7 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -49,6 +50,9 @@ enum test {
 	FIFO_MIXED_TAILS,
 	FIFO_NARROW_TAIL,
 	FIFO_WIDEN_TAIL,
+	FIFO_SYNC_EQUAL,
+	FIFO_SYNC_HIGHER,
+	FIFO_BURST,
 	RR_PREEMPT_MOVABLE,
 	RR_PREEMPT_OVERLAP,
 	BATCH_HANDOFF,
@@ -82,6 +86,9 @@ static const char * const names[] = {
 	[FIFO_MIXED_TAILS] = "equal FIFO tails keep arrival order across queues",
 	[FIFO_NARROW_TAIL] = "earlier FIFO tail keeps its turn when pinned",
 	[FIFO_WIDEN_TAIL] = "earlier FIFO tail keeps its turn when made movable",
+	[FIFO_SYNC_EQUAL] = "movable FIFO reader runs alongside an equal FIFO writer",
+	[FIFO_SYNC_HIGHER] = "pinned FIFO writer runs alongside a higher FIFO reader",
+	[FIFO_BURST] = "second highest FIFO reader runs first on the freed CPU",
 	[RR_PREEMPT_MOVABLE] = "movable FIFO runs after the RR task nearest expiry is preempted",
 	[RR_PREEMPT_OVERLAP] = "overlapping FIFO affinities preserve the earlier RR expiry",
 	[BATCH_HANDOFF] = "BATCH makes progress when its tick target becomes FIFO",
@@ -387,6 +394,76 @@ static void finish_waiter(struct waiter w)
 {
 	check(!reap(w.pid));
 	close(w.gate);
+}
+
+/*
+ * A pipe write requests WF_SYNC but the writer can keep running. Neither
+ * peer blocks or yields until the other acknowledges the wake. Placing
+ * both on target strands the equal-priority reader. A higher-priority
+ * reader would preempt the writer and strand it instead.
+ */
+static void fifo_sync(int reader_prio)
+{
+	struct waiter reader;
+
+	check(!pin(target));
+	reader = gated_task(SCHED_FIFO, reader_prio, true);
+	if (!reader.pid) {
+		shared->step = 1;
+		wait_value(&shared->stop, 1);
+		_exit(KSFT_PASS);
+	}
+	policy(0, SCHED_FIFO, 50);
+	wake_waiter(reader);
+	shared->stop = 1;
+	wait_value(&shared->step, 1);
+	finish_waiter(reader);
+}
+
+/*
+ * One eventfd write wakes all six readers before target can schedule.
+ * Each higher priority displaces the previous candidate. Keep the winner
+ * running so a second pick on target cannot rescue a stranded reader.
+ */
+static void fifo_burst(void)
+{
+	pid_t readers[6], blocker;
+	int fd = eventfd(0, EFD_SEMAPHORE);
+	unsigned int i;
+
+	if (fd < 0 && errno == ENOSYS)
+		_exit(KSFT_SKIP);
+	check(fd >= 0);
+	check(!pin(target));
+	for (i = 0; i < ARRAY_SIZE(readers); i++) {
+		eventfd_t value;
+		int none = 0;
+
+		readers[i] = spawn();
+		check(readers[i] >= 0);
+		if (readers[i]) {
+			/* The pinned RT child must block before we can run. */
+			wait_value(&shared->step, i + 1);
+			allow_both(readers[i]);
+			continue;
+		}
+		policy(0, SCHED_FIFO, 41 + i);
+		shared->step = i + 1;
+		check(!eventfd_read(fd, &value) && value == 1);
+		if (i == ARRAY_SIZE(readers) - 1) {
+			shared->busy = 0;
+			wait_value(&shared->first, ARRAY_SIZE(readers) - 1);
+		} else {
+			atomic_compare_exchange_strong(&shared->first, &none, i + 1);
+		}
+		_exit(KSFT_PASS);
+	}
+	blocker = occupy_spare();
+	check(!eventfd_write(fd, ARRAY_SIZE(readers)));
+	for (i = 0; i < ARRAY_SIZE(readers); i++)
+		check(!reap(readers[i]));
+	check(!reap(blocker));
+	close(fd);
 }
 
 #define FIFO_ROUNDS 64
@@ -1070,6 +1147,10 @@ static void run(enum test test, bool yield_enabled)
 			fifo_mixed_tails();
 		else if (test == FIFO_NARROW_TAIL || test == FIFO_WIDEN_TAIL)
 			fifo_move_tail(test == FIFO_WIDEN_TAIL);
+		else if (test == FIFO_SYNC_EQUAL || test == FIFO_SYNC_HIGHER)
+			fifo_sync(test == FIFO_SYNC_EQUAL ? 50 : 51);
+		else if (test == FIFO_BURST)
+			fifo_burst();
 		else if (test == RR_PREEMPT_MOVABLE)
 			rr_preempt_movable();
 		else if (test == RR_PREEMPT_OVERLAP)
@@ -1088,10 +1169,14 @@ static void run(enum test test, bool yield_enabled)
 	/* A stuck test cannot starve this controller on a separate vCPU. */
 	while (now_ms() < end) {
 		if (waitpid(pid, &status, WNOHANG) == pid) {
-			if (WIFEXITED(status) && WEXITSTATUS(status) == KSFT_SKIP)
-				ksft_test_result_skip("%s exceeded timing window\n", names[test]);
-			else
+			if (WIFEXITED(status) && WEXITSTATUS(status) == KSFT_SKIP) {
+				const char *reason = test == FIFO_BURST ?
+					"requires CONFIG_EVENTFD" : "exceeded timing window";
+
+				ksft_test_result_skip("%s %s\n", names[test], reason);
+			} else {
 				ksft_test_result(status == 0, "%s\n", names[test]);
+			}
 			return;
 		}
 		usleep(5000);
