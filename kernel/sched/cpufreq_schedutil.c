@@ -47,10 +47,25 @@ struct sugov_cpu {
 	bool			iowait_boost_pending;
 	unsigned int		iowait_boost;
 	u64			last_update;
+#ifdef CONFIG_SCHED_ALT
+	u64			last_sample;
+	/* Short bursts without a full load sample, under rq->lock. */
+	u64			busy_start;
+	u64			duty_start;
+	u64			busy_time;
+	unsigned long		duty_util;
+	/* Completed measurement visible to siblings under update_lock. */
+	unsigned long		shared_duty;
+	u64			duty_stamp;
+#endif
 
 	unsigned long		util;
 	unsigned long		bw_min;
 	unsigned long		bw_max;
+#ifdef CONFIG_SCHED_ALT
+	/* Zero until the first direct request, or after a frequency fallback. */
+	unsigned long		perf_capacity;
+#endif
 
 	/* The field below is for single-CPU policies only: */
 #ifdef CONFIG_NO_HZ_COMMON
@@ -59,6 +74,97 @@ struct sugov_cpu {
 };
 
 static DEFINE_PER_CPU(struct sugov_cpu, sugov_cpu);
+
+#ifdef CONFIG_SCHED_ALT
+static bool sugov_hook_active(struct sugov_cpu *sg_cpu, int cpu)
+{
+	struct update_util_data *data;
+
+	data = rcu_dereference_sched(*per_cpu_ptr(&cpufreq_update_util_data, cpu));
+	if (data != &sg_cpu->update_util)
+		return false;
+	/* The comparison with a known address can break the dependency. */
+	smp_acquire__after_ctrl_dep();
+	return true;
+}
+
+static u64 sugov_duty_window(struct sugov_policy *sg_policy)
+{
+	return max_t(u64, RQ_LOAD_WINDOW_NS, READ_ONCE(sg_policy->freq_update_delay_ns));
+}
+
+/*
+ * A train of short bursts can miss every tick and end before each delayed
+ * sample. Idle-exit samples alone can only raise the request. After
+ * consecutive short bursts, sample complete idle-to-idle cycles here,
+ * after the work has run, without adding a periodic timer.
+ */
+void sugov_update_idle(u64 time)
+{
+	struct sugov_cpu *sg_cpu = this_cpu_ptr(&sugov_cpu);
+	unsigned long capacity;
+	u64 elapsed;
+
+	if (!sugov_hook_active(sg_cpu, smp_processor_id()))
+		return;
+	/*
+	 * A tick partway through a sub-ms burst can miss the idle portion
+	 * of every cycle. Only discard the window after a sample with a
+	 * full window of active history, as for the delayed busy sample.
+	 */
+	if (!sg_cpu->busy_start || sg_cpu->last_sample >= sg_cpu->busy_start + RQ_LOAD_WINDOW_NS) {
+		sg_cpu->duty_start = 0;
+		sg_cpu->busy_time = 0;
+		return;
+	}
+	if (!sg_cpu->duty_start) {
+		sg_cpu->duty_start = time;
+		return;
+	}
+
+	sg_cpu->busy_time += time - sg_cpu->busy_start;
+	elapsed = time - sg_cpu->duty_start;
+	if (elapsed < sugov_duty_window(sg_cpu->sg_policy))
+		return;
+
+	/*
+	 * rq_load_update() already published zero for idle. Pass the duty
+	 * to this callback. A shared policy retains its own copy under
+	 * update_lock so siblings never read this temporary field.
+	 */
+	capacity = arch_scale_cpu_capacity(sg_cpu->cpu);
+	sg_cpu->duty_util = mul_u64_u64_div_u64_roundup(sg_cpu->busy_time, capacity, elapsed);
+	sg_cpu->update_util.func(&sg_cpu->update_util, time, 0);
+	sg_cpu->duty_util = 0;
+	sg_cpu->duty_start = time;
+	sg_cpu->busy_time = 0;
+}
+
+/*
+ * Called locally under rq->lock on an idle-to-busy transition. A train
+ * of bursts can evade every periodic tick. last_update records even
+ * remote I/O requests the driver rejected, so throttle the extra calls
+ * against actual samples and previous local attempts instead.
+ */
+void sugov_update_busy(u64 time)
+{
+	struct sugov_cpu *sg_cpu = this_cpu_ptr(&sugov_cpu);
+	bool pending;
+
+	if (!sugov_hook_active(sg_cpu, smp_processor_id()))
+		return;
+	sg_cpu->busy_start = time;
+	/* A rejected I/O request can carry a boost even with no load history. */
+	pending = sg_cpu->last_update > sg_cpu->last_sample &&
+		  time - sg_cpu->last_update <= TICK_NSEC;
+	if ((time - sg_cpu->last_sample >= RQ_LOAD_WINDOW_NS &&
+	     (this_rq()->load_util || pending)) ||
+	    READ_ONCE(sg_cpu->sg_policy->limits_changed)) {
+		sg_cpu->last_sample = time;
+		sg_cpu->update_util.func(&sg_cpu->update_util, time, SCHED_CPUFREQ_IDLE_EXIT);
+	}
+}
+#endif
 
 /************************ Governor internals ***********************/
 
@@ -69,8 +175,8 @@ static void sugov_update_rate_limit_us(struct sugov_policy *sg_policy)
 	 * Otherwise, on 32-bit platforms, both operands are converted to
 	 * 32-bit unsigned long and the multiplication may overflow.
 	 */
-	sg_policy->freq_update_delay_ns =
-		(s64)sg_policy->tunables->rate_limit_us * NSEC_PER_USEC;
+	WRITE_ONCE(sg_policy->freq_update_delay_ns,
+		   (s64)sg_policy->tunables->rate_limit_us * NSEC_PER_USEC);
 }
 
 static void sugov_update_rate_limit_us_sync(struct sugov_policy *sg_policy)
@@ -129,7 +235,7 @@ static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
 
 	delta_ns = time - sg_policy->last_freq_update_time;
 
-	return delta_ns >= sg_policy->freq_update_delay_ns;
+	return delta_ns >= READ_ONCE(sg_policy->freq_update_delay_ns);
 }
 
 static bool sugov_update_next_freq(struct sugov_policy *sg_policy, u64 time,
@@ -192,11 +298,33 @@ unsigned long get_capacity_ref_freq(struct cpufreq_policy *policy)
 	return policy->cur + (policy->cur >> 2);
 }
 
+static inline bool sugov_wake_sample(struct sugov_cpu *sg_cpu, u64 time, unsigned int flags)
+{
+#ifdef CONFIG_SCHED_ALT
+	/* An early tick still contains pre-wake idle history. */
+	return (flags & SCHED_CPUFREQ_IDLE_EXIT) ||
+	       (!sg_cpu->duty_util && time - sg_cpu->busy_start < RQ_LOAD_WINDOW_NS);
+#else
+	return false;
+#endif
+}
+
+/* Only the CPU whose rq lock we hold can supply a duty measurement. */
+static inline unsigned long sugov_duty_util(struct sugov_cpu *sg_cpu)
+{
+#ifdef CONFIG_SCHED_ALT
+	return sg_cpu->duty_util;
+#else
+	return 0;
+#endif
+}
+
 /**
  * get_next_freq - Compute a new frequency for a given cpufreq policy.
  * @sg_policy: schedutil policy object to compute the new frequency for.
  * @util: Current CPU utilization.
  * @max: CPU capacity.
+ * @wake: Only raise the request unless the policy limits changed.
  *
  * If the utilization is frequency-invariant, choose the new frequency to be
  * proportional to it, that is
@@ -215,7 +343,8 @@ unsigned long get_capacity_ref_freq(struct cpufreq_policy *policy)
  * cpufreq driver limitations.
  */
 static unsigned int get_next_freq(struct sugov_policy *sg_policy,
-				  unsigned long util, unsigned long max)
+				  unsigned long util, unsigned long max,
+				  bool wake)
 {
 	struct cpufreq_policy *policy = sg_policy->policy;
 	unsigned int freq;
@@ -225,6 +354,19 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 
 	if (freq == sg_policy->cached_raw_freq && !sg_policy->need_freq_update)
 		return sg_policy->next_freq;
+
+	/*
+	 * The wake sample includes idle decay but little of the new work.
+	 * Keep the old request and its cache intact for the first full
+	 * sample. If limits changed, resolve the request against them.
+	 */
+	if (wake) {
+		unsigned int prev = sg_policy->next_freq ?: READ_ONCE(policy->cur);
+
+		if (freq <= prev && !sg_policy->need_freq_update)
+			return sg_policy->next_freq;
+		freq = max(freq, prev);
+	}
 
 	sg_policy->cached_raw_freq = freq;
 	return cpufreq_driver_resolve_freq(policy, freq);
@@ -399,6 +541,10 @@ static bool sugov_hold_freq(struct sugov_cpu *sg_cpu)
 	 */
 	if (scx_switched_all())
 		return false;
+#else
+	/* The measured interval includes idle even with periodic ticks. */
+	if (sg_cpu->duty_util)
+		return false;
 #endif /* !CONFIG_SCHED_ALT */
 
 	/* if capped by uclamp_max, always update to be in compliance */
@@ -445,8 +591,11 @@ static inline bool sugov_update_single_common(struct sugov_cpu *sg_cpu,
 	if (!sugov_should_update_freq(sg_cpu->sg_policy, time))
 		return false;
 
+#ifdef CONFIG_SCHED_ALT
+	sg_cpu->last_sample = time;
+#endif
 	boost = sugov_iowait_apply(sg_cpu, time, max_cap);
-	sugov_get_util(sg_cpu, boost);
+	sugov_get_util(sg_cpu, max(boost, sugov_duty_util(sg_cpu)));
 
 	return true;
 }
@@ -457,6 +606,7 @@ static void sugov_update_single_freq(struct update_util_data *hook, u64 time,
 	struct sugov_cpu *sg_cpu = container_of(hook, struct sugov_cpu, update_util);
 	struct sugov_policy *sg_policy = sg_cpu->sg_policy;
 	unsigned int cached_freq = sg_policy->cached_raw_freq;
+	bool wake = sugov_wake_sample(sg_cpu, time, flags);
 	unsigned long max_cap;
 	unsigned int next_f;
 
@@ -465,9 +615,9 @@ static void sugov_update_single_freq(struct update_util_data *hook, u64 time,
 	if (!sugov_update_single_common(sg_cpu, time, max_cap, flags))
 		return;
 
-	next_f = get_next_freq(sg_policy, sg_cpu->util, max_cap);
+	next_f = get_next_freq(sg_policy, sg_cpu->util, max_cap, wake);
 
-	if (sugov_hold_freq(sg_cpu) && next_f < sg_policy->next_freq &&
+	if (!wake && sugov_hold_freq(sg_cpu) && next_f < sg_policy->next_freq &&
 	    !sg_policy->need_freq_update) {
 		next_f = sg_policy->next_freq;
 
@@ -498,6 +648,10 @@ static void sugov_update_single_perf(struct update_util_data *hook, u64 time,
 	struct sugov_cpu *sg_cpu = container_of(hook, struct sugov_cpu, update_util);
 	struct sugov_policy *sg_policy = sg_cpu->sg_policy;
 	unsigned long prev_util = sg_cpu->util;
+	bool wake = sugov_wake_sample(sg_cpu, time, flags);
+#ifdef CONFIG_SCHED_ALT
+	unsigned long prev_min = sg_cpu->bw_min, prev_max = sg_cpu->bw_max;
+#endif
 	unsigned long max_cap;
 
 	/*
@@ -506,6 +660,9 @@ static void sugov_update_single_perf(struct update_util_data *hook, u64 time,
 	 * the performance levels depends on the frequency invariance.
 	 */
 	if (!arch_scale_freq_invariant()) {
+#ifdef CONFIG_SCHED_ALT
+		sg_cpu->perf_capacity = 0;
+#endif
 		sugov_update_single_freq(hook, time, flags);
 		return;
 	}
@@ -515,8 +672,38 @@ static void sugov_update_single_perf(struct update_util_data *hook, u64 time,
 	if (!sugov_update_single_common(sg_cpu, time, max_cap, flags))
 		return;
 
-	if (sugov_hold_freq(sg_cpu) && sg_cpu->util < prev_util)
+#ifdef CONFIG_SCHED_ALT
+	if (wake) {
+		if (!sg_cpu->perf_capacity) {
+			struct cpufreq_policy *policy = sg_policy->policy;
+			unsigned int max_freq = READ_ONCE(policy->cpuinfo.max_freq);
+			unsigned int cur = min(READ_ONCE(policy->cur), max_freq);
+
+			if (max_freq)
+				prev_util = div_u64((u64)cur * max_cap, max_freq);
+		}
+		sg_cpu->util = max(sg_cpu->util, prev_util);
+	}
+#endif
+	if (!wake && sugov_hold_freq(sg_cpu) && sg_cpu->util < prev_util)
 		sg_cpu->util = prev_util;
+
+#ifdef CONFIG_SCHED_ALT
+	/*
+	 * Reissuing the same request restarts the rate limit. A wake can
+	 * keep the initial frequency floor, but a duty sample must match
+	 * all four arguments of a previous adjust_perf() call.
+	 */
+	if (!sg_policy->need_freq_update && sg_cpu->util == prev_util &&
+	    (wake || sg_cpu->duty_util)) {
+		if (!sg_cpu->perf_capacity && wake)
+			return;
+		if (sg_cpu->perf_capacity == max_cap && sg_cpu->bw_min == prev_min &&
+		    sg_cpu->bw_max == prev_max)
+			return;
+	}
+	sg_cpu->perf_capacity = max_cap;
+#endif
 
 	cpufreq_driver_adjust_perf(sg_policy->policy, sg_cpu->bw_min,
 				   sg_cpu->util, sg_cpu->bw_max, max_cap);
@@ -525,10 +712,14 @@ static void sugov_update_single_perf(struct update_util_data *hook, u64 time,
 	sg_policy->last_freq_update_time = time;
 }
 
-static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
+static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time,
+					   unsigned int flags)
 {
 	struct sugov_policy *sg_policy = sg_cpu->sg_policy;
 	struct cpufreq_policy *policy = sg_policy->policy;
+#ifdef CONFIG_SCHED_ALT
+	u64 max_age = 2 * sugov_duty_window(sg_policy);
+#endif
 	unsigned long util = 0, max_cap;
 	unsigned int j;
 
@@ -539,12 +730,18 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
 		unsigned long boost;
 
 		boost = sugov_iowait_apply(j_sg_cpu, time, max_cap);
+#ifdef CONFIG_SCHED_ALT
+		if (time < j_sg_cpu->duty_stamp + max_age)
+			boost = max(boost, j_sg_cpu->shared_duty);
+		else if (j_sg_cpu->shared_duty)
+			j_sg_cpu->shared_duty = 0;
+#endif
 		sugov_get_util(j_sg_cpu, boost);
 
 		util = max(j_sg_cpu->util, util);
 	}
 
-	return get_next_freq(sg_policy, util, max_cap);
+	return get_next_freq(sg_policy, util, max_cap, sugov_wake_sample(sg_cpu, time, flags));
 }
 
 static void
@@ -556,13 +753,28 @@ sugov_update_shared(struct update_util_data *hook, u64 time, unsigned int flags)
 
 	raw_spin_lock(&sg_policy->update_lock);
 
+#ifdef CONFIG_SCHED_ALT
+	/*
+	 * Publish before the rate check. Another CPU can be the next one
+	 * allowed to update, while this CPU is between bursts. Allow one
+	 * window of skew between the siblings' completed measurements.
+	 */
+	if (sg_cpu->duty_util) {
+		sg_cpu->shared_duty = sg_cpu->duty_util;
+		sg_cpu->duty_stamp = time;
+	}
+#endif
+
 	sugov_iowait_boost(sg_cpu, time, flags);
 	sg_cpu->last_update = time;
 
 	ignore_dl_rate_limit(sg_cpu);
 
 	if (sugov_should_update_freq(sg_policy, time)) {
-		next_f = sugov_next_freq_shared(sg_cpu, time);
+#ifdef CONFIG_SCHED_ALT
+		sg_cpu->last_sample = time;
+#endif
+		next_f = sugov_next_freq_shared(sg_cpu, time, flags);
 
 		if (!sugov_update_next_freq(sg_policy, time, next_f))
 			goto unlock;
@@ -923,6 +1135,10 @@ static int sugov_start(struct cpufreq_policy *policy)
 		struct sugov_cpu *sg_cpu = &per_cpu(sugov_cpu, cpu);
 
 		cpufreq_add_update_util_hook(cpu, &sg_cpu->update_util, uu);
+#ifdef CONFIG_SCHED_ALT
+		/* This is a hint. The callback still verifies the live RCU hook. */
+		WRITE_ONCE(cpu_rq(cpu)->sugov_active, true);
+#endif
 	}
 
 	return 0;
@@ -933,8 +1149,12 @@ static void sugov_stop(struct cpufreq_policy *policy)
 	struct sugov_policy *sg_policy = policy->governor_data;
 	unsigned int cpu;
 
-	for_each_cpu(cpu, policy->cpus)
+	for_each_cpu(cpu, policy->cpus) {
+#ifdef CONFIG_SCHED_ALT
+		WRITE_ONCE(cpu_rq(cpu)->sugov_active, false);
+#endif
 		cpufreq_remove_update_util_hook(cpu);
+	}
 
 	synchronize_rcu();
 

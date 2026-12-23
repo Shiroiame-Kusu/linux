@@ -204,6 +204,7 @@ struct rq {
 
 	int cpu;		/* cpu of this runqueue */
 	bool online;
+	bool sugov_active;	/* Skip the idle transition hooks for other governors. */
 
 #ifdef CONFIG_HAVE_SCHED_AVG_IRQ
 	struct sched_avg	avg_irq;
@@ -737,6 +738,14 @@ static inline int sched_tick_offload_init(void) { return 0; }
 unsigned long sugov_effective_cpu_perf(int cpu, unsigned long actual,
 				 unsigned long min,
 				 unsigned long max);
+
+#ifdef CONFIG_CPU_FREQ_GOV_SCHEDUTIL
+void sugov_update_busy(u64 time);
+void sugov_update_idle(u64 time);
+#else
+static inline void sugov_update_busy(u64 time) { }
+static inline void sugov_update_idle(u64 time) { }
+#endif
 
 extern void schedule_idle(void);
 

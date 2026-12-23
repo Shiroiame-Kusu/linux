@@ -2,13 +2,15 @@
 #ifndef _LINUX_SCHED_CPUFREQ_H
 #define _LINUX_SCHED_CPUFREQ_H
 
+#include <linux/bits.h>
 #include <linux/types.h>
 
 /*
  * Interface between cpufreq drivers and the scheduler:
  */
 
-#define SCHED_CPUFREQ_IOWAIT	(1U << 0)
+#define SCHED_CPUFREQ_IOWAIT	BIT_U32(0)
+#define SCHED_CPUFREQ_IDLE_EXIT	BIT_U32(1)
 
 #ifdef CONFIG_CPU_FREQ
 struct cpufreq_policy;

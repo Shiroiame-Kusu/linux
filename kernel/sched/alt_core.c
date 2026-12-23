@@ -3283,8 +3283,13 @@ static inline void ttwu_do_activate(struct task_struct *p, int wake_flags)
 		 * running by the time one picks it up).
 		 */
 		if (p->in_iowait) {
+			unsigned int flags = SCHED_CPUFREQ_IOWAIT;
+
+			/* An idle target has no load from the new burst yet. */
+			if (rq->curr == rq->idle)
+				flags |= SCHED_CPUFREQ_IDLE_EXIT;
 			update_rq_clock(rq);
-			cpufreq_update_util(rq, SCHED_CPUFREQ_IOWAIT);
+			cpufreq_update_util(rq, flags);
 		}
 	}
 	activate_task(p, rq, false);
@@ -6795,8 +6800,16 @@ picked:
 
 		/*printk(KERN_INFO "sched: %px -> %px\n", prev, next);*/
 		rq->nr_switches++;
-		if (prev == rq->idle || next == rq->idle)
+		if (prev == rq->idle || next == rq->idle) {
 			rq_load_update(rq, next != rq->idle);
+			if (IS_ENABLED(CONFIG_CPU_FREQ_GOV_SCHEDUTIL) &&
+			    READ_ONCE(rq->sugov_active)) {
+				if (prev == rq->idle)
+					sugov_update_busy(rq->clock);
+				else
+					sugov_update_idle(rq->clock);
+			}
+		}
 		/*
 		 * RCU users of rcu_dereference(rq->curr) may not see
 		 * changes to task_struct made by pick_next_task().
