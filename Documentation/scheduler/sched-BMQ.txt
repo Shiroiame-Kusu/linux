@@ -5,6 +5,25 @@ Select CONFIG_SCHED_ALT and CONFIG_SCHED_BMQ to use LFBMQ. The default
 slice is 1,048,576 ns. A task that sleeps carries its unused time into its
 next run. The regular scheduler tick checks expiry. A high-resolution
 timer can handle a shorter remaining slice when another task is waiting.
+The timer decision includes peers returning to the queue after a switch.
+For RR, a lower-ranked local resident alone does not justify a timer.
+If a peer wakes or changes to the same rank later, the running CPU can
+arm the timer for the remaining CPU time. This also applies to eligible
+global arrivals. When several RR CPUs are eligible, the scheduler
+prefers the earliest estimated expiry without a timer or outstanding
+request. Another arrival can then cover a different CPU. A remote
+request rechecks the running task and queue before starting the CPU's
+pinned timer. When preemption or a policy or priority change takes an
+RR CPU out of the rotation, the scheduler checks global waiters at
+the old rank. Each waiter can cover a different remaining RR CPU,
+even when two waiters share some eligible CPUs. Each selected CPU
+gets an expiry request and, on full dynticks, a tick dependency.
+The search ends once all eligible RR CPUs have been covered.
+
+Fork charges the parent's execution before splitting its remaining slice.
+A fully deboosted, pinned ordinary task with no competition or pending
+scheduler work can renew its slice directly at the local tick, even if
+the global queue holds work known to be ineligible on that CPU.
 
 Policy and service
 ------------------
@@ -12,36 +31,73 @@ Policy and service
 CPU stop work has the highest rank. FIFO, RR and tasks with inherited
 real-time priorities retain their exact effective RT ordering. FIFO tasks
 give up their turn on a blocking wait or an explicit yield. RR tasks also
-rotate on expiry. The RT runtime limit counts ticks since the last blocking
-wait. A finite limit keeps the scheduling tick active on a full-dynticks CPU.
+rotate on expiry. Higher-priority preemption preserves the interrupted
+turn across local and global queues. Each RT rank has its own sequence
+for comparing local and global waiters. The newest interrupted head
+precedes older heads. Among tails, the earlier turn takes precedence.
+Reapplying an unchanged policy or CPU mask preserves a waiter's place.
+The RR interval query returns zero for FIFO. The RT runtime limit counts
+ticks since the last blocking wait. A finite limit keeps the scheduling
+tick active on a full-dynticks CPU.
 
 NORMAL and BATCH combine nice and a dynamic adjustment into 32 ranks.
 Consuming a slice increases the adjustment up to +12. Blocking and sleep
 reduce it, down to -12 for NORMAL and 0 for BATCH. These adjustments affect
 scheduling. CPU accounting continues to classify nice time by static nice.
 
-On an ordinary expiry the picker admits peers at the same rank. Local
-and global work take turns when both have eligible peers. One in eight
-contested ordinary expiries gives a rotating NORMAL or BATCH rank a turn
-after checking for RT work. This lets CPU-bound workers progress even
-when sleeping is the only way to improve their dynamic priority. It does
-not implement proportional shares or a wall-clock latency guarantee.
+A runnable task entering BATCH loses any negative adjustment immediately.
+On an ordinary expiry the picker admits peers at the same rank. When
+both queues have eligible peers, it compares the first eligible waiter
+from each by wake or switch-out time. This uses the existing clock
+sample and can be approximate across CPUs with clock skew. Keeping the
+stamp during placement avoids charging a task for being moved. A new
+rank starts a new wait.
+
+Each CPU counts ordinary execution across short runs, including runs
+that end by blocking. After eight base slices of ordinary CPU time,
+the next block or ordinary expiry can give a rotating NORMAL or BATCH
+rank a turn. Yielding only contributes time actually used. RT work takes
+precedence and leaves the turn due. A directed yield can defer the turn.
+An uncontested pick or an exhausted set of ordinary waiters resets the
+budget. This offers progress under contention without promising
+proportional shares or a wall-clock latency bound.
 User SCHED_IDLE ranks below every ordinary task and above the idle thread.
 
 Queue ownership
 ---------------
 
-The global runqueue (GRQ) has a lock-free arrivals stack and a locked FIFO
-per rank. A refill appends arrivals oldest first. A CPU that exhausted a
-FIFO with no eligible task may skip that FIFO on subsequent picks. New
-arrivals bypass the cached miss. A refill invalidates misses before the
-stack is detached. Affinity changes detach and republish queued tasks.
+The global runqueue (GRQ) uses a lock-free arrivals stack for ordinary
+and user-idle work. A refill appends arrivals to the rank's locked FIFO
+oldest first. RT waiters enter their ordered FIFO under the rank lock.
+Their turn is assigned before placement, so a displaced handoff or an
+affinity change can return an earlier turn to a populated queue. A new
+head or tail takes constant time. Returning an older turn can require a
+walk of the RT rank. Local RT queues preserve the same order.
+
+A CPU that exhausted a FIFO with no eligible task may skip that FIFO
+on subsequent picks. Idle CPUs also exclude known misses when
+looking for a remote CPU to kick. A complete scan can record other
+candidate CPUs excluded by every task's affinity, even if those
+CPUs have stayed idle since enqueue. A temporary
+priority mismatch cannot establish a miss. New arrivals bypass cached
+misses. A refill clears published misses before detaching the stack.
+It restores misses in the picker's CPU mask word when every appended
+task also excludes those CPUs. This bounds the additional refill work
+to one word per arrival. The picker skips the batch it just checked.
+RT insertion preserves complete misses on CPUs the new task excludes.
+During an RR handoff the scheduler can skip the rest of the FIFO once
+all remaining peers have complete misses.
+
+A successful pick can also record the end of a prefix the CPU found
+ineligible. Removing that boundary or inserting an RT waiter
+invalidates it. Affinity changes detach and republish queued tasks.
 
 Local ingress uses preempt_list. A pinned or migration-disabled waiter
 can reside in a per-CPU priority FIFO under the runqueue lock. Selecting
 one such task leaves other pinned tasks in place. A movable task that
 loses a local pick is eligible for placement elsewhere. A directed yield
-prefers the target among ties after higher-ranked eligible work.
+prefers the target among ties for that pick. It leaves the resident
+queue order intact if higher-ranked work wins.
 
 The task's __sched_prio identifies its global bucket and local_prio
 identifies its local FIFO. An index of -1 indicates no membership in that
@@ -49,14 +105,78 @@ queue. Ingress and detached local candidates retain TASK_ON_RQ_PREEMPT
 and wake_cpu until the picker commits or re-places them. The two FIFOs
 share pq_fifo because a task cannot belong to both.
 
+A waker must verify ownership while holding the corresponding lock.
+Checking the last CPU alone is insufficient because a different CPU can
+pick a global waiter. A wakeup that finds a queued task under its last
+runqueue lock retries unless the task is still current there.
+
+When no direct handoff succeeds, a global wake can request a pick on
+a CPU without reserving the task. This check uses the published rank
+and a stable CPU mask because a picker may already have taken the
+task. A higher-priority local wake can win that pick. After publishing
+its final rank the notified CPU checks for remaining work it can pass
+to another eligible CPU. Multiple requests can share the scan. A direct
+handoff already has a destination.
+
+The sched_waking event marks the wake attempt. The sched_wakeup and
+sched_wakeup_new events report a runnable task. For a direct handoff
+the target is the selected CPU. For global placement the CPU field
+still describes the last assignment. Use sched_switch to identify
+actual execution and include wake-list transit when measuring delay.
+
 Placement and configuration
 ---------------------------
 
 Wakeups use topology and priority masks as hints. The destination lock
-protects final validation. On supported hybrid x86 systems, hardware core
-types supply defaults. The pcore_cpus= and ucore_cpus= boot arguments
-override automatic classification. CPU teardown repairs affinity if the
-last eligible CPU disappears, including for tasks already waiting.
+protects final validation. SMT siblings share a core lock for updates to
+the generic idle mask and the fully and partially idle core masks.
+On supported hybrid x86 systems, hardware core types supply defaults.
+When core types are unavailable, the scheduler uses normalized
+architecture capacity at boot to distinguish maximum-capacity cores
+from lower-capacity cores. The pcore_cpus= and ucore_cpus= boot
+arguments override automatic classification. CPU teardown repairs
+affinity if the last eligible CPU disappears, including for tasks already
+waiting. A pending move follows a running task to its actual CPU.
+Migration-disabled tasks acquire a temporary single-CPU mask only
+if they switch out.
+
+When a movable ordinary task would renew its slice, the scheduler can
+move it to an equivalent idle core to let a pinned ordinary waiter run.
+The destination is rechecked under its lock. If placement fails, the
+runner stays eligible on its original CPU.
+
+On full-dynticks CPUs, global arrivals can restart the tick on a CPU
+that can rotate an equal-rank peer or offer ordinary service. When
+that CPU starts running RT work, another eligible CPU can take over
+the service tick. The same applies to user-idle waiters when an
+ordinary task takes their CPU. The scheduler also checks for higher
+ranked work after publishing a CPU rank change.
+
+Frequency updates
+-----------------
+
+Each completed 131,072 ns load block contributes its busy fraction
+with half the weight of the updated history. A full window spans eight
+blocks. The published load drops to zero on idle entry. With schedutil,
+an idle exit can resample recent activity or an unserved I/O boost.
+Early samples can raise the request. Lower requests wait for measured
+activity unless a policy limit changes. Short bursts that escape a
+full sample are measured over complete idle-to-idle intervals. Shared
+policies retain a completed duty sample across the next sampling window.
+
+When full dynticks can suppress the local tick, schedutil can arrange
+a delayed sample after a full window and the policy's rate limit. Remote
+updates can run on a housekeeping CPU. If the driver rejects a remote
+request, the owner rechecks it locally. Idle entry cancels sampling and
+governor shutdown drains timers and pending work.
+
+When the reference depends on the applied frequency, a full-load fast
+switch can schedule another sample only while the applied frequency
+increases below the ceiling. Slow drivers notify busy CPUs on completion
+of an upward change. These paths avoid polling a pending transition.
+A sample displaced by a shared policy's rate limit can follow the new
+deadline once. Policy limit changes restart sampling on busy full-dynticks
+CPUs without postponing an imminent sample.
 
 LFBMQ supports CPU accounting and cpuset affinity. It has no SCHED_DEADLINE,
 SCHED_ISO, per-task utilization clamps, or CPU controller weights and quotas.
@@ -64,6 +184,17 @@ Select the standard scheduler for workloads that require these facilities.
 
 See Documentation/admin-guide/sysctl/kernel.rst for sched_ttwu_queue,
 sched_yield_to and yield_type. The sched selftests include lfbmq for
-ordinary service and runnable counts, and lfbmq_rt for explicitly opted-in
-disposable virtual machines. Boot with nohz_full= on the last test CPU to
-exercise remote and local tick handling.
+ordinary service during blocking handoffs, runnable counts, yields and
+wakeups during affinity changes. Set LFBMQ_TEST_GRQ=1 to include the
+concurrent pick and affinity test with two quiet CPUs and a control CPU.
+
+The lfbmq_rt test requires an explicitly opted-in disposable virtual
+machine. Use at least three CPUs for mixed-affinity tests, including FIFO
+service across remote takeovers, mixed-queue ordering, affinity changes
+and repeated priority changes. With yield_type=0 the suite skips only
+the cases that depend on yielding.
+Boot with nohz_full= on the last two test CPUs to exercise RR preemption
+and BATCH service after a switch to FIFO with both ticks stopped.
+With at least four CPUs, include the last three in nohz_full= to test
+overlapping FIFO affinities. This case needs high-resolution timers
+and three distinct remaining RR budgets shorter than a tick.
