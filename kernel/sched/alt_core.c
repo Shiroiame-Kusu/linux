@@ -6163,9 +6163,9 @@ static bool wakeup_srq_task(int cpu, bool check_local)
 }
 
 /*
- * A successful pick can follow a long ineligible prefix. Cache the last
- * rejected link under the bucket lock, sharing that boundary between CPUs
- * in one bitmap word. A different boundary simply replaces the hint.
+ * Cache the last affinity rejection before an eligible waiter, even if
+ * a local peer wins the tie. CPUs in one bitmap word share the boundary
+ * under the bucket lock. A different boundary simply replaces the hint.
  * Appending never changes a prefix. Removing the boundary or inserting
  * at the head invalidates it. Affinity changes detach before modifying.
  */
@@ -6200,8 +6200,6 @@ static struct task_struct *srq_first_allowed(struct sched_run_queue *srq, int id
 		if (peer && idx < MIN_SCHED_NORMAL_PRIO && !queued_before(p, peer))
 			return NULL;
 		if (srq_task_allowed(p, cpu)) {
-			if (peer && idx >= MIN_SCHED_NORMAL_PRIO && !queued_before(p, peer))
-				return NULL;
 			if (pos != fifo && cpu_active(cpu) && !cpu_dying(cpu)) {
 				if (bucket->skip != pos || bucket->skip_word != BIT_WORD(cpu)) {
 					bucket->skip = pos;
@@ -6210,6 +6208,8 @@ static struct task_struct *srq_first_allowed(struct sched_run_queue *srq, int id
 				}
 				bucket->skip_cpus |= BIT_MASK(cpu);
 			}
+			if (peer && idx >= MIN_SCHED_NORMAL_PRIO && !queued_before(p, peer))
+				return NULL;
 			return p;
 		}
 		pos = pos->next;
