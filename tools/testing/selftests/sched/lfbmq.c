@@ -6,10 +6,12 @@
  */
 #define _GNU_SOURCE
 #include <poll.h>
+#include <limits.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -485,6 +487,73 @@ out:
 			 n, rounds, GRQ_ROUNDS);
 }
 
+/* Field 18 (priority) of /proc/<pid>/stat, after the comm field. */
+static int stat_priority(pid_t pid)
+{
+	char path[64], buf[1024];
+	char *p;
+	FILE *f;
+	int i;
+
+	snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+	f = fopen(path, "r");
+	if (!f)
+		return INT_MIN;
+	if (!fgets(buf, sizeof(buf), f)) {
+		fclose(f);
+		return INT_MIN;
+	}
+	fclose(f);
+	p = strrchr(buf, ')');
+	if (!p)
+		return INT_MIN;
+	p += 2;
+	/* token 0 is state (field 3); field 18 is token 15 */
+	for (i = 0; i < 15; i++) {
+		p = strchr(p, ' ');
+		if (!p)
+			return INT_MIN;
+		p++;
+	}
+	return atoi(p);
+}
+
+/*
+ * A boosted (freshly woken) or deboosted (long-running) parent must not leak
+ * its transient BMQ boost_prio into the child. For a nice-0 SCHED_OTHER task
+ * task_prio() reports 20 when boost_prio is zero.
+ */
+static void fork_priority_reset(void)
+{
+	struct timespec ts = { .tv_nsec = 20 * NS_PER_MS };
+	int64_t end;
+	pid_t pid;
+	bool ok = true;
+
+	nanosleep(&ts, NULL);
+	pid = fork();
+	if (pid < 0)
+		ksft_exit_fail_perror("fork");
+	if (!pid)
+		_exit(stat_priority(getpid()) == 20 ? KSFT_PASS : KSFT_FAIL);
+	if (wait_worker(pid, now(CLOCK_MONOTONIC) + 2000 * NS_PER_MS) != KSFT_PASS)
+		ok = false;
+
+	/* Burn enough slices for deboost_task() to reach its cap. */
+	end = now(CLOCK_MONOTONIC) + 200 * NS_PER_MS;
+	while (now(CLOCK_MONOTONIC) < end)
+		;
+	pid = fork();
+	if (pid < 0)
+		ksft_exit_fail_perror("fork");
+	if (!pid)
+		_exit(stat_priority(getpid()) == 20 ? KSFT_PASS : KSFT_FAIL);
+	if (wait_worker(pid, now(CLOCK_MONOTONIC) + 2000 * NS_PER_MS) != KSFT_PASS)
+		ok = false;
+
+	ksft_test_result(ok, "fork starts at nominal priority\n");
+}
+
 int main(void)
 {
 	const char *grq = getenv("LFBMQ_TEST_GRQ");
@@ -517,7 +586,7 @@ int main(void)
 	if (shared == MAP_FAILED)
 		ksft_exit_fail_perror("mmap");
 
-	ksft_set_plan(7 + stress);
+	ksft_set_plan(8 + stress);
 	ksft_print_msg("control CPU %d, test CPUs %d and %d\n",
 		       cpus[0], cpus[1], cpus[2]);
 	run(NORMAL, "nice +19 worker among pinned peers");
@@ -525,6 +594,7 @@ int main(void)
 	run(MIXED_NICE, "nice +2 worker behind nice 0");
 	run(RUNNABLE, "runnable count includes pinned waiters");
 	run(YIELD_PAIR, "pinned SCHED_IDLE peers switch on yield");
+	fork_priority_reset();
 	blocking_service();
 	moving_waiter();
 	if (stress)

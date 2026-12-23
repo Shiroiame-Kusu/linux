@@ -194,6 +194,9 @@ LFBMQ supports CPU accounting and cpuset affinity. It has no SCHED_DEADLINE,
 SCHED_ISO, per-task utilization clamps, or CPU controller weights and quotas.
 Select the standard scheduler for workloads that require these facilities.
 
+A forked task starts with no sleep boost or deboost; transient parent
+priority adjustment is not inherited across fork.
+
 See Documentation/admin-guide/sysctl/kernel.rst for sched_ttwu_queue,
 sched_yield_to and yield_type. The sched selftests include lfbmq for
 ordinary service during blocking handoffs, runnable counts, yields and

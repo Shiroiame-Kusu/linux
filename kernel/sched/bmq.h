@@ -77,7 +77,14 @@ static inline void sched_task_renew(struct task_struct *p, const struct rq *rq)
 }
 
 static inline void sched_task_sanity_check(struct task_struct *p, struct rq *rq) {}
-static inline void sched_task_fork(struct task_struct *p, struct rq *rq) {}
+static inline void sched_task_fork(struct task_struct *p, struct rq *rq)
+{
+	/*
+	 * task_struct was copied from the parent: a transient sleep boost or
+	 * slice-expiry deboost must not leak into the child's initial rank.
+	 */
+	p->boost_prio = 0;
+}
 
 static inline void do_sched_yield_type_1(struct task_struct *p, struct rq *rq)
 {
