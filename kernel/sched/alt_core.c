@@ -4412,12 +4412,6 @@ prepare_lock_switch(struct rq *rq, struct task_struct *next)
 
 static inline void finish_lock_switch(struct rq *rq)
 {
-	/*
-	 * If we are tracking spinlock dependencies then we have to
-	 * fix up the runqueue lock - which gets 'carried over' from
-	 * prev into current:
-	 */
-	spin_acquire(&rq->lock.dep_map, 0, 0, _THIS_IP_);
 	__balance_callbacks(rq);
 	hrtick_schedule_exit(rq);
 	raw_spin_unlock_irq(&rq->lock);
@@ -4545,6 +4539,8 @@ static struct rq *finish_task_switch(struct task_struct *prev)
 	prev_state = READ_ONCE(prev->__state);
 	vtime_task_switch(prev);
 	perf_event_task_sched_in(prev, current);
+	/* Restore lockdep ownership before finish_task() uses the carried rq lock. */
+	spin_acquire(&rq->lock.dep_map, 0, 0, _THIS_IP_);
 	finish_task(prev, rq);
 	tick_nohz_task_switch();
 	finish_lock_switch(rq);
