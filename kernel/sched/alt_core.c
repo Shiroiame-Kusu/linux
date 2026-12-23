@@ -2924,10 +2924,18 @@ static inline void ttwu_do_activate(struct task_struct *p, int wake_flags)
 	mark_waiter(p, now, false);
 	sched_info_wakeup(p, p->in_iowait ? local_clock() : now);
 
-	if ((wake_flags & WF_CURRENT_CPU) && cpumask_test_cpu(smp_processor_id(), p->cpus_ptr)) {
+	rq = NULL;
+	if (unlikely(wake_flags & WF_CURRENT_CPU) && is_cpu_allowed(p, smp_processor_id())) {
 		rq = this_rq();
 		raw_spin_lock(&rq->lock);
-	} else {
+		/* An unbound waiter cannot rely on a FIFO waker ever yielding. */
+		if (p->nr_cpus_allowed > 1 && !is_migration_disabled(p) &&
+		    !preempt_handoff_ok(p, rq)) {
+			raw_spin_unlock(&rq->lock);
+			rq = NULL;
+		}
+	}
+	if (!rq) {
 		int kick_cpu;
 
 		/*
