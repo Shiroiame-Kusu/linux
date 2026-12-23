@@ -160,6 +160,19 @@ waiting. A pending move follows a running task to its actual CPU.
 Migration-disabled tasks acquire a temporary single-CPU mask only
 if they switch out.
 
+A synchronous wake (WF_SYNC) can keep a short exchange on the waker's
+CPU when it has no local waiters. Both tasks must be movable NORMAL or
+BATCH user tasks with the same CPU mask and equal effective rank. The
+last run before each task blocked and the wakee's sleep must each be
+shorter than 4 microseconds. Longer bursts use normal placement so
+peers can run in parallel. Real-time tasks, including tasks with an
+inherited RT priority, and deferred wakeups bypass this hint.
+
+The hint requires an available high-resolution scheduler timer. If
+the waker keeps running, the timer requests another pick after 10
+microseconds so a spare CPU can take the waiter. Actual wakeup latency
+can be longer. A blocking handoff cancels or reuses the timer.
+
 When a movable ordinary task would renew its slice, the scheduler can
 move it to an equivalent idle core to let a pinned ordinary waiter run.
 The destination is rechecked under its lock. If placement fails, the
@@ -212,10 +225,11 @@ a control CPU.
 The lfbmq_rt test requires an explicitly opted-in disposable virtual
 machine. Use at least three CPUs for mixed-affinity tests, including FIFO
 service across remote takeovers, mixed-queue ordering, affinity changes
-and repeated priority changes. Pipe tests check that a pinned FIFO writer
-and a movable reader can both run. With CONFIG_EVENTFD, a single write
-wakes six FIFO readers to check priority order when a second CPU becomes
-available. Setting yield_type=0 skips the cases that depend on yielding.
+and repeated priority changes. Pipe tests check progress with pinned
+and movable writers, including a switch to FIFO after a synchronous
+wake. With CONFIG_EVENTFD, a single write wakes six FIFO readers to check
+priority order when a second CPU becomes available. Setting yield_type=0
+skips the cases that depend on yielding.
 Boot with nohz_full= on the last two test CPUs to exercise RR preemption
 and BATCH service after a switch to FIFO with both ticks stopped.
 With at least four CPUs, include the last three in nohz_full= to test
