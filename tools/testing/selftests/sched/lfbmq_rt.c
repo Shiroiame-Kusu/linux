@@ -44,6 +44,9 @@ enum test {
 	FIFO_LOWER_OVER_MOVABLE,
 	FIFO_TAKEOVER,
 	FIFO_REORDER,
+	FIFO_MIXED_TAILS,
+	FIFO_NARROW_TAIL,
+	FIFO_WIDEN_TAIL,
 	RR_WAKE_MOVABLE,
 	TIMER_SLACK,
 	RT_LIMIT,
@@ -71,6 +74,9 @@ static const char * const names[] = {
 	[FIFO_LOWER_OVER_MOVABLE] = "pinned FIFO lowered to 50 precedes movable tail and head",
 	[FIFO_TAKEOVER] = "pinned FIFO gets turns after remote takeovers",
 	[FIFO_REORDER] = "movable FIFO gets turns across pinned priority changes",
+	[FIFO_MIXED_TAILS] = "equal FIFO tails keep arrival order across queues",
+	[FIFO_NARROW_TAIL] = "earlier FIFO tail keeps its turn when pinned",
+	[FIFO_WIDEN_TAIL] = "earlier FIFO tail keeps its turn when made movable",
 	[RR_WAKE_MOVABLE] = "RR peer wakes while its previous CPU runs FIFO",
 	[TIMER_SLACK]	= "RT timer slack and reset on fork",
 	[RT_LIMIT]	= "RLIMIT_RTTIME soft and hard limits",
@@ -628,6 +634,61 @@ static void fifo_order(bool movable, bool peer_movable)
 		release_spare(blocker);
 }
 
+/*
+ * All three waiters compete on target. Alternating sources would run
+ * the movable waiter before the second pinned one. A yield must put
+ * each behind both peers, including those waiting on the other queue.
+ */
+static void fifo_mixed_tails(void)
+{
+	struct waiter w[3];
+	pid_t blocker;
+	int i;
+
+	check(!pin(target));
+	blocker = occupy_spare();
+	for (i = 0; i < ARRAY_SIZE(w); i++) {
+		w[i] = gated_task(SCHED_FIFO, 50, i == 2);
+		if (!w[i].pid) {
+			check(atomic_fetch_add(&shared->step, 1) == i);
+			check(!sched_yield());
+			check(atomic_fetch_add(&shared->step, 1) == i + ARRAY_SIZE(w));
+			_exit(KSFT_PASS);
+		}
+	}
+	policy(0, SCHED_FIFO, 80);
+	for (i = 0; i < ARRAY_SIZE(w); i++)
+		wake_waiter(w[i]);
+	policy(0, SCHED_OTHER, 0);
+	for (i = 0; i < ARRAY_SIZE(w); i++)
+		finish_waiter(w[i]);
+	release_spare(blocker);
+}
+
+/* Move the older tail into the younger one's queue before either can run. */
+static void fifo_move_tail(bool widen)
+{
+	struct waiter older, younger;
+	pid_t blocker;
+	cpu_set_t mask;
+
+	check(!pin(target));
+	blocker = occupy_spare();
+	older = waiter(SCHED_FIFO, 50, 1, !widen);
+	younger = waiter(SCHED_FIFO, 50, 2, widen);
+	policy(0, SCHED_FIFO, 80);
+	wake_waiter(older);
+	wake_waiter(younger);
+	check(!sched_getaffinity(younger.pid, sizeof(mask), &mask));
+	check(!sched_setaffinity(older.pid, sizeof(mask), &mask));
+	check(!shared->first);
+	policy(0, SCHED_OTHER, 0);
+	finish_waiter(older);
+	finish_waiter(younger);
+	release_spare(blocker);
+	check(shared->first == 1);
+}
+
 static void timer_slack(void)
 {
 	int original = prctl(PR_GET_TIMERSLACK);
@@ -700,6 +761,7 @@ static bool needs_yield(enum test test)
 	case RR_RESUME_OVER_MOVABLE:
 	case FIFO_TAKEOVER:
 	case FIFO_REORDER:
+	case FIFO_MIXED_TAILS:
 		return true;
 	default:
 		return false;
@@ -753,6 +815,10 @@ static void run(enum test test, bool yield_enabled)
 			fifo_takeover();
 		else if (test == FIFO_REORDER)
 			fifo_reorder();
+		else if (test == FIFO_MIXED_TAILS)
+			fifo_mixed_tails();
+		else if (test == FIFO_NARROW_TAIL || test == FIFO_WIDEN_TAIL)
+			fifo_move_tail(test == FIFO_WIDEN_TAIL);
 		else if (test == TIMER_SLACK)
 			timer_slack();
 		else if (test == RT_LIMIT || test == RT_PRLIMIT)
