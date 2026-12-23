@@ -1778,6 +1778,38 @@ static noinline void rr_retarget(struct rq *rq, int prio)
 	}
 }
 
+#ifdef CONFIG_NO_HZ_FULL
+/*
+ * A GRQ arrival can restart just one tick. If that CPU stops offering
+ * ordinary service, a peer may still be running tickless. Reconsider
+ * only waiters that could have depended on this CPU. Its new rank is
+ * already visible to queued_task_tick_cpu().
+ */
+static noinline void nohz_retarget_waiters(int cpu, int first)
+{
+	int idx;
+
+	if (cpumask_any_but(tick_nohz_full_mask, cpu) >= nr_cpu_ids)
+		return;
+
+	/* Pair the change of rank with the post-publication GRQ scan. */
+	smp_mb();
+	for (idx = srq_next_candidate(cpu, first, SCHED_QUEUE_BITS);
+	     idx < SCHED_QUEUE_BITS;
+	     idx = srq_next_candidate(cpu, idx + 1, SCHED_QUEUE_BITS)) {
+		struct srq_bucket *bucket = &grq.bucket[idx];
+		struct task_struct *p;
+
+		guard(raw_spinlock)(&bucket->lock);
+		if (!llist_empty(&grq.arrivals[idx].head))
+			srq_bucket_refill(&grq, idx);
+		list_for_each_entry(p, &bucket->fifo, pq_fifo)
+			if (cpumask_test_cpu(cpu, p->cpus_ptr))
+				update_queued_task_tick_dependency(p, p->cpus_ptr);
+	}
+}
+#endif
+
 static inline void leave_rank(struct rq *rq, int prio, bool was_rr, struct task_struct *next)
 {
 	if (was_rr) {
@@ -1786,6 +1818,15 @@ static inline void leave_rank(struct rq *rq, int prio, bool was_rr, struct task_
 			rr_retarget(rq, prio);
 		return;
 	}
+#ifdef CONFIG_NO_HZ_FULL
+	if (!tick_nohz_full_cpu(cpu_of(rq)) || prio < MIN_SCHED_NORMAL_PRIO ||
+	    prio == IDLE_TASK_SCHED_PRIO)
+		return;
+	if (rt_task(next))
+		nohz_retarget_waiters(cpu_of(rq), MIN_SCHED_NORMAL_PRIO);
+	else if (prio == USER_IDLE_SCHED_PRIO && fair_policy(next->policy) && next != rq->idle)
+		nohz_retarget_waiters(cpu_of(rq), USER_IDLE_SCHED_PRIO);
+#endif
 }
 
 static int srq_remote_target(const struct cpumask *allowed, int cpu, int limit);
@@ -6716,7 +6757,7 @@ picked:
 
 		hrtick_rr_update(cpu, prev->policy == SCHED_RR, next->policy == SCHED_RR);
 		publish_next_rank(rq, cpu, next, service);
-		if (unlikely(prev->policy == SCHED_RR))
+		if (unlikely(prev->policy == SCHED_RR) || tick_nohz_full_cpu(cpu))
 			leave_rank(rq, task_sched_prio(prev), prev->policy == SCHED_RR, next);
 
 		/* Also unlocks the rq: */
