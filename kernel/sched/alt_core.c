@@ -1292,6 +1292,8 @@ static inline bool hrtick_can_start(struct rq *rq, struct task_struct *p)
 	       !test_tsk_need_resched(p) && hrtick_enabled(rq);
 }
 
+#define HRTICK_MIN_NS	(10 * NSEC_PER_USEC)
+
 /* Callers hold this CPU's rq lock with IRQs off. */
 static inline void hrtick_start(struct rq *rq, s64 delay)
 {
@@ -1299,7 +1301,7 @@ static inline void hrtick_start(struct rq *rq, s64 delay)
 	ktime_t time;
 
 	/* Avoid a storm of timer interrupts on very short slices. */
-	time = ktime_add_ns(ktime_get(), max_t(s64, delay, 10000));
+	time = ktime_add_ns(ktime_get(), max_t(s64, delay, HRTICK_MIN_NS));
 	if (hrtick_needs_rearm(timer, time))
 		hrtimer_start(timer, time, HRTIMER_MODE_ABS_PINNED_HARD);
 }
@@ -2663,6 +2665,54 @@ static __always_inline bool preempt_handoff_ok(struct task_struct *p, struct rq 
 	       task_sched_prio(p) < READ_ONCE(cpu_prio(cpu));
 }
 
+/* Longer bursts benefit from running in parallel on separate CPUs. */
+#define SYNC_WAKE_NS	(4 * NSEC_PER_USEC)
+
+#ifdef CONFIG_SCHED_HRTICK
+static inline bool sync_wake_peer(struct task_struct *p)
+{
+	return !p->sched_task_hot && p->nr_cpus_allowed > 1 &&
+	       !is_migration_disabled(p) && fair_policy(p->policy) &&
+	       !rt_task(p) && !(p->flags & (PF_KTHREAD | PF_EXITING));
+}
+
+/*
+ * WF_SYNC suggests a short exchange, but a pipe writer can keep running.
+ * Only pair equal-rank ordinary tasks that can move to the same CPUs.
+ * Either side of a FIFO exchange could strand the other. Check effective
+ * priority too, since an ordinary task can inherit an RT priority.
+ */
+static inline struct rq *sync_wakeup_rq_trylock(struct task_struct *p)
+{
+	struct rq *rq = this_rq();
+	int cpu = cpu_of(rq);
+
+	if (!in_task() || !sync_wake_peer(p) || !raw_spin_trylock(&rq->lock))
+		return NULL;
+
+	if (rq->online && is_cpu_allowed(p, cpu) && sync_wake_peer(rq->curr) &&
+	    is_preempt_list_empty(cpu) && hrtick_enabled(rq) &&
+	    !hrtimer_is_queued(&rq->hrtick_timer) &&
+	    task_sched_prio(p) == READ_ONCE(cpu_prio(cpu)) &&
+	    cpumask_equal(p->cpus_ptr, rq->curr->cpus_ptr)) {
+		/*
+		 * If the waker keeps running, re-place the waiter at an
+		 * early pick. A blocking handoff cancels or reuses the timer.
+		 */
+		hrtick_start(rq, HRTICK_MIN_NS);
+		return rq;
+	}
+
+	raw_spin_unlock(&rq->lock);
+	return NULL;
+}
+#else
+static inline struct rq *sync_wakeup_rq_trylock(struct task_struct *p)
+{
+	return NULL;
+}
+#endif
+
 /*
  * Trace the runnable task before another CPU can pick it. A direct wake
  * already owns its destination lock. A GRQ wake has no final CPU yet.
@@ -3237,6 +3287,8 @@ static inline void ttwu_do_activate(struct task_struct *p, int wake_flags)
 {
 	struct rq *rq;
 	u64 now = local_clock();
+	/* mark_waiter() reuses the sleep timestamp for queue order. */
+	bool sync = (wake_flags & WF_SYNC) && now - p->last_ran < SYNC_WAKE_NS;
 
 	sched_task_ttwu(p, now);
 	this_cpu_inc(alt_nr_running);
@@ -3264,6 +3316,8 @@ static inline void ttwu_do_activate(struct task_struct *p, int wake_flags)
 			raw_spin_unlock(&rq->lock);
 			rq = NULL;
 		}
+	} else if (sync) {
+		rq = sync_wakeup_rq_trylock(p);
 	}
 	if (!rq) {
 		int kick_cpu;
@@ -4016,6 +4070,7 @@ static inline void __sched_fork(u64 clone_flags, struct task_struct *p)
 {
 	p->on_rq			= 0;
 	p->on_cpu			= 0;
+	p->sched_task_hot		= IS_ENABLED(CONFIG_SCHED_HRTICK);
 	p->utime			= 0;
 	p->stime			= 0;
 	p->sched_time			= 0;
@@ -4130,10 +4185,16 @@ int sched_cgroup_fork(struct task_struct *p, struct kernel_clone_args *kargs)
 		} else {
 			parent->time_slice -= p->time_slice;
 #ifdef CONFIG_SCHED_HRTICK
-			if (hrtick_can_start(rq, parent))
-				hrtick_start(rq, parent->time_slice);
-			else if (unlikely(parent->policy == SCHED_RR))
+			if (hrtick_can_start(rq, parent)) {
+				struct hrtimer *timer = &rq->hrtick_timer;
+
+				/* A fork must not postpone an earlier WF_SYNC pick. */
+				if (!hrtimer_is_queued(timer) ||
+				    hrtimer_get_remaining(timer) > parent->time_slice)
+					hrtick_start(rq, parent->time_slice);
+			} else if (unlikely(parent->policy == SCHED_RR)) {
 				hrtick_rr_publish(rq);
+			}
 #endif
 		}
 	}
@@ -6606,6 +6667,9 @@ static bool try_to_block_task(struct rq *rq, struct task_struct *p,
 		*task_state_p = TASK_RUNNING;
 		return false;
 	}
+	/* Keep cache-hot peers on normal placement after substantial work. */
+	if (IS_ENABLED(CONFIG_SCHED_HRTICK))
+		p->sched_task_hot = rq->clock_task - rq->curr_arrival >= SYNC_WAKE_NS;
 	p->sched_contributes_to_load =
 		(task_state & TASK_UNINTERRUPTIBLE) &&
 		!(task_state & TASK_NOLOAD) &&
