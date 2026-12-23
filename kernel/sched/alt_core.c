@@ -236,20 +236,22 @@ static __always_inline void sched_cpu_level_join(const int cpu, const int prio)
  * out of its level and set_rq_online() puts it back in at whatever cpu_prio()
  * says then. Both run under this rq->lock, as every caller of this does.
  */
-static __always_inline void update_sched_cpu_prio(const int cpu, const int prio)
+static __always_inline bool update_sched_cpu_prio(const int cpu, const int prio)
 {
 	int last_prio = READ_ONCE(cpu_prio(cpu));
 
 	if (prio == last_prio)
-		return;
+		return false;
 
 	WRITE_ONCE(cpu_prio(cpu), prio);
 
 	if (!cpu_rq(cpu)->online)
-		return;
+		return false;
 
 	sched_cpu_level_leave(cpu, last_prio);
 	sched_cpu_level_join(cpu, prio);
+	/* A scan may have missed us between the two levels, even on promotion. */
+	return true;
 }
 
 /* task function */
@@ -1198,7 +1200,15 @@ static void nohz_csd_func(void *info)
 
 #endif /* CONFIG_NO_HZ_COMMON */
 
-void yield_task(struct rq *rq)
+/* Keep the topology updates out of the common repeat-yield path. */
+static noinline void yield_deboost(struct rq *rq, struct task_struct *p)
+{
+	do_sched_yield_type_1(p, rq);
+	if (update_sched_cpu_prio(cpu_of(rq), task_sched_prio(p)))
+		smp_mb__after_atomic(); /* Publish the drop before the pick. */
+}
+
+static __always_inline void yield_task(struct rq *rq)
 {
 	struct task_struct *p;
 
@@ -1210,9 +1220,8 @@ void yield_task(struct rq *rq)
 		return;
 
 	/*
-	 * Forfeit the rest of the slice: the __schedule() that follows then
-	 * sees it expired and admits equal-priority tasks, which is what a
-	 * yield is for -- POSIX asks it of SCHED_FIFO/RR, and mainline's
+	 * Forfeit the rest of the slice so check_curr() admits equal-priority
+	 * tasks on this pick. POSIX asks it of SCHED_FIFO/RR, and mainline's
 	 * EEVDF yield pushes the deadline out by a slice to the same end.
 	 * Deboosting alone did nothing for a task already at the bottom of
 	 * its range, i.e. every CPU hog, because a running task is only
@@ -1223,10 +1232,12 @@ void yield_task(struct rq *rq)
 	/* Expired even for a task its slice does not expire, see check_curr(). */
 	rq->yielded = true;
 
-	if (!rt_task(p)) {
-		do_sched_yield_type_1(p, rq);
-		update_sched_cpu_prio(cpu_of(rq), task_sched_prio(p));
-	}
+	/*
+	 * Publish a changed rank before the GRQ scan so a concurrent waker
+	 * sees the deboost. A repeat yield has no new rank to publish.
+	 */
+	if (!rt_task(p) && p->boost_prio != MAX_PRIORITY_ADJ)
+		yield_deboost(rq, p);
 }
 
 static __always_inline
@@ -6126,13 +6137,14 @@ out:
 /*
  * Constants for the sched_mode argument of __schedule().
  *
- * The mode argument allows RT enabled kernels to differentiate a
- * preemption from blocking on an 'sleeping' spin/rwlock.
+ * Positive modes count as preemption for schedule_debug() and RCU.
+ * A yield is a voluntary scheduling point, like SM_NONE.
  */
- #define SM_IDLE		(-1)
- #define SM_NONE		0
- #define SM_PREEMPT		1
- #define SM_RTLOCK_WAIT		2
+#define SM_YIELD		(-2)
+#define SM_IDLE			(-1)
+#define SM_NONE			0
+#define SM_PREEMPT		1
+#define SM_RTLOCK_WAIT		2
 
 /*
  * Helper function for __schedule()
@@ -6260,6 +6272,12 @@ static void __sched notrace __schedule(int sched_mode)
 	hrtick_schedule_enter(rq);
 
 	update_rq_clock(rq);
+
+	/* The yielding task and the picker share this rq lock acquisition. */
+	if (sched_mode == SM_YIELD) {
+		schedstat_inc(rq->yld_count);
+		yield_task(rq);
+	}
 
 	switch_count = &prev->nivcsw;
 
@@ -6428,10 +6446,13 @@ static __always_inline void __schedule_loop(int sched_mode)
 		preempt_disable();
 		__schedule(sched_mode);
 		sched_preempt_enable_no_resched();
+		/* A reschedule on return must not forfeit a second slice. */
+		if (sched_mode == SM_YIELD)
+			sched_mode = SM_NONE;
 	} while (need_resched());
 }
 
-asmlinkage __visible void __sched schedule(void)
+static __always_inline void schedule_common(int mode)
 {
 	struct task_struct *tsk = current;
 
@@ -6441,10 +6462,20 @@ asmlinkage __visible void __sched schedule(void)
 
 	if (!task_is_running(tsk))
 		sched_submit_work(tsk);
-	__schedule_loop(SM_NONE);
+	__schedule_loop(mode);
 	sched_update_worker(tsk);
 }
+
+asmlinkage __visible void __sched schedule(void)
+{
+	schedule_common(SM_NONE);
+}
 EXPORT_SYMBOL(schedule);
+
+void __sched do_sched_yield(void)
+{
+	schedule_common(SM_YIELD);
+}
 
 /*
  * synchronize_rcu_tasks() makes sure that no task is stuck in preempted

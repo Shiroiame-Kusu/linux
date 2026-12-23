@@ -471,7 +471,7 @@ DEFINE_LOCK_GUARD_1(task_rq_lock, struct task_struct,
 		    struct rq *rq; struct rq_flags rf)
 
 extern int sched_yield_type;
-extern void yield_task(struct rq *rq);
+void do_sched_yield(void);
 extern int yield_to_task(struct task_struct *p);
 
 DECLARE_STATIC_KEY_FALSE(sched_smt_present);

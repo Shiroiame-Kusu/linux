@@ -1463,6 +1463,7 @@ SYSCALL_DEFINE3(sched_getaffinity, pid_t, pid, unsigned int, len,
 	return ret;
 }
 
+#ifndef CONFIG_SCHED_ALT
 static void do_sched_yield(void)
 {
 	struct rq *rq;
@@ -1471,11 +1472,7 @@ static void do_sched_yield(void)
 	rq = this_rq_lock_irq(&rf);
 
 	schedstat_inc(rq->yld_count);
-#ifdef CONFIG_SCHED_ALT
-	yield_task(rq);
-#else /* !CONFIG_SCHED_ALT */
 	rq->donor->sched_class->yield_task(rq);
-#endif /* !CONFIG_SCHED_ALT */
 
 	preempt_disable();
 	rq_unlock_irq(rq, &rf);
@@ -1483,6 +1480,7 @@ static void do_sched_yield(void)
 
 	schedule();
 }
+#endif /* !CONFIG_SCHED_ALT */
 
 /**
  * sys_sched_yield - yield the current processor to other threads.
