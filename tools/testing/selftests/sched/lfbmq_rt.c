@@ -6,9 +6,11 @@
  *     LFBMQ_RT_DISPOSABLE_VM=1 ./lfbmq_rt
  *
  * Boot with nohz_full=<last CPU> to also exercise stopped-tick wakeups.
+ * Include the penultimate CPU to test RR preemption with two stopped ticks.
  * The interrupted-turn and FIFO service tests need kernel.yield_type != 0.
  * The controller stays on the first allowed CPU. Its descendants run on
  * the last CPU, plus the penultimate CPU for the movable tests (3+ CPUs).
+ * The overlapping affinity test uses the last three CPUs (4+ CPUs).
  */
 #define _GNU_SOURCE
 #include <sched.h>
@@ -47,6 +49,9 @@ enum test {
 	FIFO_MIXED_TAILS,
 	FIFO_NARROW_TAIL,
 	FIFO_WIDEN_TAIL,
+	RR_PREEMPT_MOVABLE,
+	RR_PREEMPT_OVERLAP,
+	BATCH_HANDOFF,
 	RR_WAKE_MOVABLE,
 	TIMER_SLACK,
 	RT_LIMIT,
@@ -77,6 +82,9 @@ static const char * const names[] = {
 	[FIFO_MIXED_TAILS] = "equal FIFO tails keep arrival order across queues",
 	[FIFO_NARROW_TAIL] = "earlier FIFO tail keeps its turn when pinned",
 	[FIFO_WIDEN_TAIL] = "earlier FIFO tail keeps its turn when made movable",
+	[RR_PREEMPT_MOVABLE] = "movable FIFO runs after the RR task nearest expiry is preempted",
+	[RR_PREEMPT_OVERLAP] = "overlapping FIFO affinities preserve the earlier RR expiry",
+	[BATCH_HANDOFF] = "BATCH makes progress when its tick target becomes FIFO",
 	[RR_WAKE_MOVABLE] = "RR peer wakes while its previous CPU runs FIFO",
 	[TIMER_SLACK]	= "RT timer slack and reset on fork",
 	[RT_LIMIT]	= "RLIMIT_RTTIME soft and hard limits",
@@ -90,8 +98,10 @@ static struct {
 	atomic_int first;
 	atomic_int turns;
 	atomic_int stop;
+	atomic_int preemptions;
+	atomic_int delayed;
 } *shared;
-static int target, spare = -1;
+static int target, spare = -1, extra = -1;
 
 /* All checks below run in children. Keep TAP output in the controller. */
 #define check(cond) do {						\
@@ -311,9 +321,10 @@ struct waiter {
 /*
  * The parent is pinned at normal priority. Each child runs on that CPU
  * at RT priority until it blocks, before the parent can widen its affinity.
+ * An RR child can first consume a specified number of quarter slices.
  * Like fork(), return a zero pid in the child, here after wake_waiter().
  */
-static struct waiter gated_task(int which, int priority, bool movable)
+static struct waiter gated_task_after(int which, int priority, bool movable, int rr_quarters)
 {
 	int gate[2], ready[2];
 	char byte = 0;
@@ -324,6 +335,15 @@ static struct waiter gated_task(int which, int priority, bool movable)
 	check(pid >= 0);
 	if (!pid) {
 		policy(0, which, priority);
+		if (rr_quarters) {
+			int64_t spent = interval_ns() * rr_quarters / 4;
+			int64_t start;
+
+			check(!sched_yield());
+			start = runtime_ns(CLOCK_THREAD_CPUTIME_ID);
+			while (runtime_ns(CLOCK_THREAD_CPUTIME_ID) - start < spent)
+				;
+		}
 		check(write(ready[1], &byte, 1) == 1);
 		check(read(gate[0], &byte, 1) == 1);
 		return (struct waiter){ 0 };
@@ -335,6 +355,11 @@ static struct waiter gated_task(int which, int priority, bool movable)
 	if (movable)
 		allow_both(pid);
 	return (struct waiter){ pid, gate[1] };
+}
+
+static struct waiter gated_task(int which, int priority, bool movable)
+{
+	return gated_task_after(which, priority, movable, 0);
 }
 
 static struct waiter waiter(int which, int priority, int id, bool movable)
@@ -493,6 +518,192 @@ static void fifo_reorder(void)
 	release_spare(blocker);
 	ksft_print_msg("%d movable turns in %d pinned turns\n", shared->turns, FIFO_ROUNDS);
 	check(shared->turns > 0);
+}
+
+static struct waiter rr_incumbent(bool shorter)
+{
+	struct waiter w = gated_task_after(SCHED_RR, 50, false, shorter ? 3 : 2);
+	int64_t end;
+
+	if (w.pid)
+		return w;
+	shared->turns++;
+	if (shorter) {
+		wait_value(&shared->step, 1);
+		_exit(KSFT_PASS);
+	}
+
+	/*
+	 * Start counting only after the other CPU is occupied by FIFO 90.
+	 * Count execution time to allow for interruptions. If no peer runs
+	 * in 20 whole quanta, record the delay and exit to free this CPU.
+	 */
+	wait_value(&shared->busy, 1);
+	end = runtime_ns(CLOCK_THREAD_CPUTIME_ID) + 20 * interval_ns();
+	while (!shared->step && runtime_ns(CLOCK_THREAD_CPUTIME_ID) < end)
+		;
+	if (!shared->step)
+		shared->delayed++;
+	_exit(KSFT_PASS);
+}
+
+/*
+ * The FIFO peer last ran on the CPU with the shorter RR slice, so both
+ * the tick dependency and the timer can land there. Preempt that CPU
+ * just after the wake. The other RR must still rotate to the peer.
+ */
+static void rr_preempt_movable(void)
+{
+	int i, control = sched_getcpu();
+
+	check(control >= 0);
+	shared->preemptions = 0;
+	shared->delayed = 0;
+	for (i = 0; i < 32; i++) {
+		struct waiter peer, high, shorter, longer;
+
+		shared->busy = 0;
+		shared->step = 0;
+		shared->turns = 0;
+		/* Alternate the CPU order so either test CPU can lose its timer. */
+		check(!pin(i & 1 ? target : spare));
+		peer = waiter(SCHED_FIFO, 50, 0, true);
+		high = gated_task(SCHED_FIFO, 90, false);
+		if (!high.pid) {
+			if (!shared->step)
+				shared->preemptions++;
+			shared->busy = 1;
+			wait_value(&shared->step, 1);
+			_exit(KSFT_PASS);
+		}
+		shorter = rr_incumbent(true);
+		check(!pin(i & 1 ? spare : target));
+		longer = rr_incumbent(false);
+		check(!pin(control));
+		/* Vary the wake phase relative to the scheduler tick. */
+		usleep(1500 + (i * 137) % 1000);
+		wake_waiter(longer);
+		wake_waiter(shorter);
+		wait_value(&shared->turns, 2);
+		wake_waiter(peer);
+		wake_waiter(high);
+		finish_waiter(peer);
+		finish_waiter(high);
+		finish_waiter(shorter);
+		finish_waiter(longer);
+	}
+	ksft_print_msg("%d RR preemptions, %d waits over 20 quanta\n",
+		       shared->preemptions, shared->delayed);
+	/* A single disturbance of the guest need not fail the test. */
+	check(shared->delayed < 2);
+	if (shared->preemptions < 8)
+		_exit(KSFT_SKIP);
+}
+
+static struct waiter overlap_incumbent(int cpu, int quarters, int64_t slice)
+{
+	struct waiter w;
+	int64_t start;
+
+	check(!pin(cpu));
+	w = gated_task_after(SCHED_RR, 50, false, quarters);
+	if (w.pid)
+		return w;
+	start = runtime_ns(CLOCK_THREAD_CPUTIME_ID);
+	shared->turns++;
+	wait_value(&shared->step, 1);
+	/* Allow 1/8 slice of slack beyond the earlier survivor's half slice. */
+	if (cpu == extra && shared->first == spare &&
+	    runtime_ns(CLOCK_THREAD_CPUTIME_ID) - start > 5 * slice / 8)
+		shared->delayed = 1;
+	_exit(KSFT_PASS);
+}
+
+/*
+ * The older FIFO peer can run on all three CPUs. The newer peer can
+ * use only target and spare. Once FIFO 90 takes target, spare alone
+ * cannot cover both peers. The earlier expiry on extra must still fire.
+ */
+static void rr_preempt_overlap(void)
+{
+	int control = sched_getcpu(), trials = 0, missed = 0;
+	const int cpus[] = { spare, extra, target };
+	int64_t slice = interval_ns();
+	struct timespec res, tick;
+	unsigned int i, j;
+	cpu_set_t mask;
+
+	check(control >= 0);
+	check(!clock_getres(CLOCK_MONOTONIC, &res));
+	check(!clock_getres(CLOCK_MONOTONIC_COARSE, &tick));
+	/* Stay clear of early slice renewal and the periodic tick cutoff. */
+	if (res.tv_nsec != 1 || slice / 4 < 200000 || 3 * slice / 4 >= tick.tv_nsec) {
+		ksft_print_msg("requires three distinct sub-tick RR budgets and high-res timers\n");
+		_exit(KSFT_SKIP);
+	}
+
+	CPU_ZERO(&mask);
+	for (j = 0; j < ARRAY_SIZE(cpus); j++)
+		CPU_SET(cpus[j], &mask);
+	for (i = 0; i < 32; i++) {
+		struct waiter broad, narrow, high, rr[ARRAY_SIZE(cpus)];
+		int64_t start, setup;
+
+		shared->step = 0;
+		shared->busy = 0;
+		shared->turns = 0;
+		shared->delayed = 0;
+		check(!pin(target));
+		broad = gated_task(SCHED_FIFO, 50, false);
+		if (!broad.pid) {
+			shared->first = sched_getcpu();
+			check(shared->first >= 0);
+			shared->step = 1;
+			_exit(KSFT_PASS);
+		}
+		check(!sched_setaffinity(broad.pid, sizeof(mask), &mask));
+		narrow = gated_task(SCHED_FIFO, 50, true);
+		if (!narrow.pid)
+			_exit(KSFT_PASS);
+		high = gated_task(SCHED_FIFO, 90, false);
+		if (!high.pid) {
+			int64_t end = runtime_ns(CLOCK_MONOTONIC) + 4 * slice;
+
+			shared->busy = !shared->step;
+			while (!shared->step && runtime_ns(CLOCK_MONOTONIC) < end)
+				;
+			_exit(KSFT_PASS);
+		}
+		/* Leave 3/4 on spare, 1/2 on extra and 1/4 on target. */
+		for (j = 0; j < ARRAY_SIZE(cpus); j++)
+			rr[j] = overlap_incumbent(cpus[j], j + 1, slice);
+		check(!pin(control));
+		usleep(1500 + (i * 137) % 1000);
+		start = runtime_ns(CLOCK_MONOTONIC);
+		for (j = 0; j < ARRAY_SIZE(cpus); j++)
+			wake_waiter(rr[j]);
+		wait_value(&shared->turns, 3);
+		wake_waiter(broad);
+		wake_waiter(narrow);
+		wake_waiter(high);
+		setup = runtime_ns(CLOCK_MONOTONIC) - start;
+		finish_waiter(broad);
+		finish_waiter(narrow);
+		finish_waiter(high);
+		for (j = 0; j < ARRAY_SIZE(cpus); j++)
+			finish_waiter(rr[j]);
+		/* Reject wakes spread over half the gap between planned expiries. */
+		if (shared->busy && setup < slice / 8) {
+			trials++;
+			missed += shared->delayed;
+		}
+	}
+	ksft_print_msg("%d missed early RR expiries in %d overlapping preemptions\n",
+		       missed, trials);
+	if (trials < 12)
+		_exit(KSFT_SKIP);
+	/* Require repeated overruns before blaming timer selection. */
+	check(missed * 4 < trials);
 }
 
 static bool resume_trial(int which, bool movable, bool peer_movable)
@@ -689,6 +900,40 @@ static void fifo_move_tail(bool widen)
 	check(shared->first == 1);
 }
 
+/*
+ * Both ordinary owners can offer service to the BATCH waiter. The last
+ * CPU in the mask initially receives the tick request. Change its policy
+ * before it can serve the waiter. The other owner must rotate unaided.
+ */
+static void batch_handoff(void)
+{
+	struct waiter low;
+	int64_t start;
+	pid_t owner;
+
+	check(!pin(target));
+	low = waiter(SCHED_BATCH, 0, 0, true);
+	check(!setpriority(PRIO_PROCESS, low.pid, 19));
+	owner = spawn();
+	check(owner >= 0);
+	if (!owner) {
+		check(!pin(spare));
+		shared->busy = 1;
+		wait_value(&shared->step, 1);
+		_exit(KSFT_PASS);
+	}
+	wait_value(&shared->busy, 1);
+	/* As in rr(), allow both full-dynticks CPUs to stop their ticks. */
+	start = now_ms();
+	while (now_ms() - start < 50)
+		;
+	wake_waiter(low);
+	policy(0, SCHED_FIFO, 60);
+	wait_value(&shared->step, 1);
+	check(!reap(owner));
+	finish_waiter(low);
+}
+
 static void timer_slack(void)
 {
 	int original = prctl(PR_GET_TIMERSLACK);
@@ -762,6 +1007,8 @@ static bool needs_yield(enum test test)
 	case FIFO_TAKEOVER:
 	case FIFO_REORDER:
 	case FIFO_MIXED_TAILS:
+	case RR_PREEMPT_MOVABLE:
+	case RR_PREEMPT_OVERLAP:
 		return true;
 	default:
 		return false;
@@ -774,6 +1021,10 @@ static void run(enum test test, bool yield_enabled)
 	int status;
 	pid_t pid;
 
+	if (test == RR_PREEMPT_OVERLAP && extra < 0) {
+		ksft_test_result_skip("%s requires four CPUs\n", names[test]);
+		return;
+	}
 	if (test >= FIFO_RESUME_MOVABLE && test <= RR_WAKE_MOVABLE && spare < 0) {
 		ksft_test_result_skip("%s requires three CPUs\n", names[test]);
 		return;
@@ -819,6 +1070,12 @@ static void run(enum test test, bool yield_enabled)
 			fifo_mixed_tails();
 		else if (test == FIFO_NARROW_TAIL || test == FIFO_WIDEN_TAIL)
 			fifo_move_tail(test == FIFO_WIDEN_TAIL);
+		else if (test == RR_PREEMPT_MOVABLE)
+			rr_preempt_movable();
+		else if (test == RR_PREEMPT_OVERLAP)
+			rr_preempt_overlap();
+		else if (test == BATCH_HANDOFF)
+			batch_handoff();
 		else if (test == TIMER_SLACK)
 			timer_slack();
 		else if (test == RT_LIMIT || test == RT_PRLIMIT)
@@ -878,8 +1135,10 @@ int main(void)
 			continue;
 		if (control < 0)
 			control = i;
-		else if (target != control)
+		else if (target != control) {
+			extra = spare;
 			spare = target;
+		}
 		target = i;
 	}
 	if (control < 0 || control == target)
