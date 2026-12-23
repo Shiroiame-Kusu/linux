@@ -487,16 +487,15 @@ out:
 			 n, rounds, GRQ_ROUNDS);
 }
 
-/* Field 18 (priority) of /proc/<pid>/stat, after the comm field. */
-static int stat_priority(pid_t pid)
+/* Field 18 (priority) of /proc/self/stat, after the comm field. */
+static int stat_priority(void)
 {
-	char path[64], buf[1024];
+	char buf[1024];
 	char *p;
 	FILE *f;
-	int i;
+	int i, prio;
 
-	snprintf(path, sizeof(path), "/proc/%d/stat", pid);
-	f = fopen(path, "r");
+	f = fopen("/proc/self/stat", "r");
 	if (!f)
 		return INT_MIN;
 	if (!fgets(buf, sizeof(buf), f)) {
@@ -515,43 +514,53 @@ static int stat_priority(pid_t pid)
 			return INT_MIN;
 		p++;
 	}
-	return atoi(p);
+	return sscanf(p, "%d", &prio) == 1 ? prio : INT_MIN;
 }
 
 /*
- * A boosted (freshly woken) or deboosted (long-running) parent must not leak
- * its transient BMQ boost_prio into the child. For a nice-0 SCHED_OTHER task
- * task_prio() reports 20 when boost_prio is zero.
+ * For nice 0, BMQ reports DEFAULT_PRIO - MIN_NORMAL_PRIO (160 - 128)
+ * plus the task's current boost_prio. Only the parent should be adjusted.
  */
+static bool check_fork_priority(bool boosted)
+{
+	const int nominal = 32;
+	int parent;
+	pid_t pid;
+
+	/*
+	 * yield_type=1 starts a fresh slice at maximum deboost.
+	 * Sleep for at least 24 boost steps (4.19 ms each) to cover
+	 * the entire adjustment range from that starting point.
+	 */
+	if (sched_yield())
+		ksft_exit_fail_perror("sched_yield");
+	if (boosted)
+		sleep_until(now(CLOCK_MONOTONIC) + 110 * NS_PER_MS);
+	parent = stat_priority();
+	if (parent == INT_MIN || (boosted ? parent >= nominal : parent <= nominal)) {
+		ksft_print_msg("expected %s parent, got priority %d\n",
+			       boosted ? "boosted" : "deboosted", parent);
+		return false;
+	}
+
+	pid = fork();
+	if (pid < 0)
+		ksft_exit_fail_perror("fork");
+	if (!pid) {
+		int child = stat_priority();
+
+		ksft_print_msg("parent priority %d, child priority %d\n", parent, child);
+		_exit(child == nominal ? KSFT_PASS : KSFT_FAIL);
+	}
+	return wait_worker(pid, now(CLOCK_MONOTONIC) + 2000 * NS_PER_MS) == KSFT_PASS;
+}
+
 static void fork_priority_reset(void)
 {
-	struct timespec ts = { .tv_nsec = 20 * NS_PER_MS };
-	int64_t end;
-	pid_t pid;
-	bool ok = true;
+	bool boosted = check_fork_priority(true);
+	bool deboosted = check_fork_priority(false);
 
-	nanosleep(&ts, NULL);
-	pid = fork();
-	if (pid < 0)
-		ksft_exit_fail_perror("fork");
-	if (!pid)
-		_exit(stat_priority(getpid()) == 20 ? KSFT_PASS : KSFT_FAIL);
-	if (wait_worker(pid, now(CLOCK_MONOTONIC) + 2000 * NS_PER_MS) != KSFT_PASS)
-		ok = false;
-
-	/* Burn enough slices for deboost_task() to reach its cap. */
-	end = now(CLOCK_MONOTONIC) + 200 * NS_PER_MS;
-	while (now(CLOCK_MONOTONIC) < end)
-		;
-	pid = fork();
-	if (pid < 0)
-		ksft_exit_fail_perror("fork");
-	if (!pid)
-		_exit(stat_priority(getpid()) == 20 ? KSFT_PASS : KSFT_FAIL);
-	if (wait_worker(pid, now(CLOCK_MONOTONIC) + 2000 * NS_PER_MS) != KSFT_PASS)
-		ok = false;
-
-	ksft_test_result(ok, "fork starts at nominal priority\n");
+	ksft_test_result(boosted && deboosted, "fork starts at nominal priority\n");
 }
 
 int main(void)
