@@ -1449,7 +1449,18 @@ static inline void srq_enqueue(struct sched_run_queue *srq, struct task_struct *
 
 static inline bool is_cpu_allowed(struct task_struct *p, int cpu);
 static inline struct rq *wakeup_rq_trylock(struct task_struct *p, int *kick_cpu);
-static noinline void kick_preempt_cpu(const int cpu);
+static noinline void kick_preempt_cpu(int cpu, bool global);
+
+/*
+ * Unlike a direct handoff, a GRQ kick reserves no task. The target may
+ * instead run a stronger pinned task. Remember to look for another CPU
+ * after that decision. Multiple senders can share one pending scan.
+ */
+static inline void resched_grq(struct rq *rq)
+{
+	WRITE_ONCE(rq->grq_kick, true);
+	resched_curr(rq);
+}
 
 /* IRQs are off. A concurrent switch refreshes the dependency itself. */
 static inline bool tick_peer_timesliced(int cpu, int prio)
@@ -1565,13 +1576,13 @@ static inline void notify_grq(struct task_struct *p,
 	if (skip < 0 || unlikely(prio < MIN_SCHED_NORMAL_PRIO) || tick_nohz_full_enabled()) {
 		cpu = srq_remote_target(allowed, skip, SCHED_LEVELS - 1 - prio);
 		if (cpu < nr_cpu_ids)
-			kick_preempt_cpu(cpu);
+			kick_preempt_cpu(cpu, true);
 		return;
 	}
 	/* Check the mask directly even while its level bit is being retired. */
 	for_each_cpu_and(cpu, allowed, sched_idle_mask) {
 		if (cpu != skip && cpu_active(cpu)) {
-			kick_preempt_cpu(cpu);
+			kick_preempt_cpu(cpu, true);
 			return;
 		}
 	}
@@ -4174,7 +4185,7 @@ static inline void finish_task(struct task_struct *prev, struct rq *rq)
 				srq_enqueue(srq, prev);
 
 				if (kick_cpu < nr_cpu_ids)
-					kick_preempt_cpu(kick_cpu);
+					kick_preempt_cpu(kick_cpu, true);
 				notify_grq(prev, allowed, cpu);
 			}
 		}
@@ -5392,27 +5403,28 @@ static __always_inline void requeue_preempt_task(struct task_struct *p, const in
  */
 static void kick_irq_work_fn(struct irq_work *work)
 {
+	/* A contended local kick and a GRQ kick can share this IRQ. */
+	WRITE_ONCE(this_rq()->grq_kick, true);
 	set_tsk_need_resched(current);
 	set_preempt_need_resched();
 }
 
 static DEFINE_PER_CPU(struct irq_work, kick_irq_work) = IRQ_WORK_INIT_HARD(kick_irq_work_fn);
 
-static noinline void kick_preempt_cpu(const int cpu)
+static noinline void kick_preempt_cpu(int cpu, bool global)
 {
 	struct rq *rq = cpu_rq(cpu);
-	unsigned long flags;
 
-	/*
-	 * A kick always requests a pick, which refreshes tick dependencies.
-	 * irqsave: affine_move_task() kicks with IRQs enabled, and an
-	 * interrupt here that wakes a task pinned to @cpu takes this very lock
-	 * unconditionally (wakeup_rq_trylock()) -- a self-deadlock.
-	 */
-	if (likely(raw_spin_trylock_irqsave(&rq->lock, flags))) {
-		if (cpu_online(cpu) || cpu == smp_processor_id())
-			resched_curr(rq);
-		raw_spin_unlock_irqrestore(&rq->lock, flags);
+	/* A kick always requests a pick, which refreshes tick dependencies. */
+	lockdep_assert_irqs_disabled();
+	if (likely(raw_spin_trylock(&rq->lock))) {
+		if (cpu_online(cpu) || cpu == smp_processor_id()) {
+			if (global)
+				resched_grq(rq);
+			else
+				resched_curr(rq);
+		}
+		raw_spin_unlock(&rq->lock);
 	} else if (cpu_online(cpu)) {
 		/*
 		 * The holder may be @cpu itself in __schedule(), or anybody
@@ -5434,7 +5446,7 @@ static __always_inline void move_preempt_task(struct task_struct *p, const int c
 
 	WRITE_ONCE(p->wake_cpu, cpu);
 	llist_add(&p->pq_node, per_cpu_ptr(&preempt_list, cpu));
-	kick_preempt_cpu(cpu);
+	kick_preempt_cpu(cpu, false);
 }
 
 static __always_inline int first_allowed_cpu(struct task_struct *p)
@@ -5509,7 +5521,7 @@ static noinline void migrate_preempt_task(struct task_struct *p, const int cpu)
 	WRITE_ONCE(p->on_rq, TASK_ON_RQ_QUEUED);
 	srq_enqueue(&grq, p);
 	if (kick_cpu < nr_cpu_ids)
-		kick_preempt_cpu(kick_cpu);
+		kick_preempt_cpu(kick_cpu, true);
 	notify_grq(p, allowed, cpu);
 }
 
@@ -5628,14 +5640,35 @@ static void preempt_task_run(struct rq *rq, struct task_struct *p)
 		set_task_cpu(p, cpu_of(rq));
 }
 
-static bool srq_has_remote_level(int cpu, int limit)
+/*
+ * Build the eligible remote set once, before locking the rank. A level
+ * in retirement can have a clear summary bit despite a new member.
+ * For a relay, check any such CPUs that cannot rely on a periodic tick.
+ */
+static bool srq_remote_candidates(struct cpumask *spares, int cpu, int rank, bool relay)
 {
-	int level;
+	int level = SCHED_IDLE_LEVEL + 1, limit = SCHED_LEVELS - 1 - rank;
+	const struct cpumask *check = NULL;
+	int i;
 
-	for_each_set_bit(level, cpu_sched_prio_bitmap, limit)
-		if (cpumask_any_but(cpu_sched_prio_mask[level], cpu) < nr_cpu_ids)
-			return true;
-	return false;
+	cpumask_copy(spares, sched_idle_mask);
+	for_each_set_bit_from(level, cpu_sched_prio_bitmap, limit)
+		cpumask_or(spares, spares, cpu_sched_prio_mask[level]);
+	if (relay) {
+		if (rank < MIN_SCHED_NORMAL_PRIO)
+			check = cpu_active_mask;
+#ifdef CONFIG_NO_HZ_FULL
+		else if (tick_nohz_full_enabled())
+			check = tick_nohz_full_mask;
+#endif
+		if (check) {
+			for_each_cpu_andnot(i, check, spares)
+				if (cpu_active(i) && READ_ONCE(cpu_prio(i)) > rank)
+					__cpumask_set_cpu(i, spares);
+		}
+	}
+	__cpumask_clear_cpu(cpu, spares);
+	return !cpumask_empty(spares);
 }
 
 static int srq_remote_target(const struct cpumask *allowed, int cpu, int limit)
@@ -5688,7 +5721,7 @@ void srq_notify_refill(struct sched_run_queue *srq, int idx)
 		int cpu = srq_remote_target(&p->cpus_mask, -1, limit);
 
 		if (cpu < nr_cpu_ids)
-			kick_preempt_cpu(cpu);
+			kick_preempt_cpu(cpu, true);
 		update_queued_task_tick_dependency(p, &p->cpus_mask);
 	}
 }
@@ -5697,19 +5730,28 @@ void srq_notify_refill(struct sched_run_queue *srq, int idx)
  * After publishing idle we owe two independent answers. A remote kick
  * for an earlier task cannot rule out a later arrival runnable locally.
  * Once a target is known only test local eligibility in remaining buckets.
+ * A displaced kick only needs the remote answer, including for waiters
+ * excluded from this CPU by affinity when several requests coalesced.
  */
-static bool wakeup_srq_task(int cpu)
+static bool wakeup_srq_task(int cpu, bool check_local)
 {
 	struct sched_run_queue *srq = cpu_srq(cpu);
+	struct cpumask *spares = this_rq()->scratch_mask;
 	int idx, kick_cpu = nr_cpu_ids;
 	bool local = false;
+	bool relay = !check_local || READ_ONCE(this_rq()->grq_kick);
 
 	for_each_set_bit(idx, srq->bitmap, SCHED_QUEUE_BITS) {
 		struct srq_bucket *bucket = &srq->bucket[idx];
 		int limit = SCHED_LEVELS - 1 - idx;
-		bool remote;
 		struct task_struct *p;
+		bool remote, skip_local;
 
+		remote = kick_cpu >= nr_cpu_ids &&
+			 srq_remote_candidates(spares, cpu, idx, relay);
+		/* A weaker rank cannot preempt a CPU the stronger one could not. */
+		if (!check_local && !remote)
+			break;
 		if (kick_cpu < nr_cpu_ids && !srq_may_run(srq, idx, cpu))
 			continue;
 
@@ -5722,26 +5764,39 @@ static bool wakeup_srq_task(int cpu)
 			continue;
 		}
 
-		/* Our own idle bit says nothing about remote targets. */
-		remote = kick_cpu >= nr_cpu_ids && srq_has_remote_level(cpu, limit);
-		if (!remote && !srq_may_run(srq, idx, cpu)) {
+		/* Refill may have invalidated exclusions. Check them under lock. */
+		if (remote && bucket->has_misses)
+			remote = cpumask_andnot(spares, spares, bucket->misses);
+		skip_local = !check_local || local || !srq_may_run(srq, idx, cpu);
+		if (!remote && skip_local) {
 			raw_spin_unlock(&bucket->lock);
 			continue;
 		}
 		list_for_each_entry(p, &bucket->fifo, pq_fifo) {
-			if (!local && srq_task_allowed(p, cpu))
+			if (!local && !skip_local && srq_task_allowed(p, cpu))
 				local = true;
-			if (remote && kick_cpu >= nr_cpu_ids)
+			if (remote && kick_cpu >= nr_cpu_ids &&
+			    cpumask_intersects(spares, p->cpus_ptr)) {
 				kick_cpu = srq_remote_target(&p->cpus_mask, cpu, limit);
-			if (local && (!remote || kick_cpu < nr_cpu_ids))
+				/* A transient rank mismatch cannot prove an exclusion. */
+				if (kick_cpu >= nr_cpu_ids)
+					remote = cpumask_andnot(spares, spares, p->cpus_ptr);
+			}
+			if ((local || skip_local) && (!remote || kick_cpu < nr_cpu_ids))
 				break;
 		}
+		/* Only a complete walk proves every remaining CPU was excluded. */
+		if (remote && kick_cpu >= nr_cpu_ids) {
+			cpumask_or(bucket->misses, bucket->misses, spares);
+			WRITE_ONCE(bucket->has_misses, true);
+		}
 		raw_spin_unlock(&bucket->lock);
-		if (local && (!remote || kick_cpu < nr_cpu_ids))
+		if ((!check_local && kick_cpu < nr_cpu_ids) ||
+		    (local && ((!remote && !relay) || kick_cpu < nr_cpu_ids)))
 			break;
 	}
 	if (kick_cpu < nr_cpu_ids)
-		kick_preempt_cpu(kick_cpu);
+		kick_preempt_cpu(kick_cpu, true);
 	return local;
 }
 
@@ -6004,7 +6059,7 @@ repick:
 			 * look at the grq instead, once that task is placed.
 			 */
 			if (rq->promote_level < 0 && srq_has_work(rq_srq(rq)) &&
-			    wakeup_srq_task(cpu) && !repicked) {
+			    wakeup_srq_task(cpu, true) && !repicked) {
 				repicked = true;
 				limit = SCHED_QUEUE_BITS;
 				goto repick;
@@ -6178,6 +6233,18 @@ static __always_inline void publish_next_rank(struct rq *rq, int cpu,
 			prio = min(prio, MIN_SCHED_NORMAL_PRIO);
 		if (srq_has_below(cpu, prio))
 			resched_curr(rq);
+	}
+
+	/*
+	 * The rq lock serializes senders and IRQs are off here. The new
+	 * rank must be visible before relaying, including on a no-switch
+	 * pick. An ordinary idle entry already made this check.
+	 */
+	if (unlikely(READ_ONCE(rq->grq_kick))) {
+		WRITE_ONCE(rq->grq_kick, false);
+		if ((next != rq->idle || rq->promote_level >= 0 || !rq->online) &&
+		    srq_has_work(rq_srq(rq)))
+			wakeup_srq_task(cpu, false);
 	}
 }
 

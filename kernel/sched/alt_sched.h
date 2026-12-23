@@ -183,6 +183,8 @@ struct rq {
 	bool				block;
 	/* Explicit yield or exhausted RR turn, until prev has been requeued. */
 	bool				yielded;
+	/* A global notification has no reserved task. Relay displaced work. */
+	bool				grq_kick;
 	/*
 	 * Set by pick_next_task() for finish_task() when the current task's
 	 * slice expired with a better CPU idle: the idle level to beat, or -1.
