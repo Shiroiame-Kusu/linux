@@ -482,6 +482,18 @@ static inline void update_rq_clock(struct rq *rq)
 	update_rq_clock_task(rq, delta);
 }
 
+static inline void update_curr(struct rq *rq, struct task_struct *p)
+{
+	s64 ns = rq->clock_task - p->last_ran;
+
+	p->sched_time += ns;
+	cgroup_account_cputime(p, ns);
+	account_group_exec_runtime(p, ns);
+
+	p->time_slice -= ns;
+	p->last_ran = rq->clock_task;
+}
+
 #define RQ_LOAD_BLOCK_SHIFT	17
 #define RQ_LOAD_BLOCK_NS	(1U << RQ_LOAD_BLOCK_SHIFT)
 #define RQ_LOAD_BLOCK_MASK	(RQ_LOAD_BLOCK_NS - 1)
@@ -3650,6 +3662,7 @@ int sched_fork(u64 clone_flags, struct task_struct *p)
 
 int sched_cgroup_fork(struct task_struct *p, struct kernel_clone_args *kargs)
 {
+	struct task_struct *parent;
 	unsigned long flags;
 	struct rq *rq;
 
@@ -3658,25 +3671,31 @@ int sched_cgroup_fork(struct task_struct *p, struct kernel_clone_args *kargs)
 	 * required yet, but lockdep gets upset if rules are violated.
 	 */
 	raw_spin_lock_irqsave(&p->pi_lock, flags);
-	/*
-	 * Share the timeslice between parent and child, thus the
-	 * total amount of pending timeslices in the system doesn't change,
-	 * resulting in more scheduling fairness.
-	 */
 	rq = this_rq();
 	raw_spin_lock(&rq->lock);
 
-	rq->curr->time_slice /= 2;
-	p->time_slice = rq->curr->time_slice;
-#ifdef CONFIG_SCHED_HRTICK
-	if (rq->curr->time_slice < (s64)TICK_NSEC && task_timesliced(rq->curr) &&
-	    hrtick_enabled(rq))
-		hrtick_start(rq, rq->curr->time_slice);
-#endif
-
-	if (p->time_slice < RESCHED_NS) {
+	parent = rq->curr;
+	if (unlikely(parent == rq->idle)) {
 		p->time_slice = sysctl_sched_base_slice;
-		resched_curr(rq);
+	} else {
+		/* Charge the parent before sharing its remaining budget. */
+		update_rq_clock(rq);
+		update_curr(rq, parent);
+		p->time_slice = parent->time_slice / 2;
+		if (p->time_slice < RESCHED_NS) {
+			/* check_curr() renews the parent at the next pick. */
+			parent->time_slice = 0;
+			p->time_slice = sysctl_sched_base_slice;
+			resched_curr(rq);
+		} else {
+			parent->time_slice -= p->time_slice;
+#ifdef CONFIG_SCHED_HRTICK
+			if (parent->time_slice < (s64)TICK_NSEC &&
+			    task_timesliced(parent) && !test_tsk_need_resched(parent) &&
+			    hrtick_enabled(rq))
+				hrtick_start(rq, parent->time_slice);
+#endif
+		}
 	}
 	sched_task_fork(p, rq);
 	raw_spin_unlock(&rq->lock);
@@ -4629,23 +4648,7 @@ DEFINE_PER_CPU(struct kernel_cpustat, kernel_cpustat);
 EXPORT_PER_CPU_SYMBOL(kstat);
 EXPORT_PER_CPU_SYMBOL(kernel_cpustat);
 
-static inline void update_curr(struct rq *rq, struct task_struct *p)
-{
-	s64 ns = rq->clock_task - p->last_ran;
-
-	p->sched_time += ns;
-	cgroup_account_cputime(p, ns);
-	account_group_exec_runtime(p, ns);
-
-	p->time_slice -= ns;
-	p->last_ran = rq->clock_task;
-}
-
-/*
- * Return accounted runtime for the task.
- * Return separately the current's pending runtime that have not been
- * accounted yet.
- */
+/* Include the running task's pending runtime under its rq lock. */
 unsigned long long task_sched_runtime(struct task_struct *p)
 {
 	struct rq *rq;
