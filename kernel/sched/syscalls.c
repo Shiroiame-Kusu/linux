@@ -1706,19 +1706,20 @@ static int sched_rr_get_interval(pid_t pid, struct timespec64 *t)
 		if (retval)
 			return retval;
 
-#ifndef CONFIG_SCHED_ALT
+#ifdef CONFIG_SCHED_ALT
+		*t = ns_to_timespec64(READ_ONCE(p->policy) == SCHED_FIFO ?
+				      0 : READ_ONCE(sysctl_sched_base_slice));
+#else
 		scoped_guard (task_rq_lock, p) {
 			struct rq *rq = scope.rq;
 			if (p->sched_class->get_rr_interval)
 				time_slice = p->sched_class->get_rr_interval(rq, p);
 		}
+#endif
 	}
 
+#ifndef CONFIG_SCHED_ALT
 	jiffies_to_timespec64(time_slice, t);
-#else
-	}
-
-	*t = ns_to_timespec64(sysctl_sched_base_slice);
 #endif /* !CONFIG_SCHED_ALT */
 	return 0;
 }
