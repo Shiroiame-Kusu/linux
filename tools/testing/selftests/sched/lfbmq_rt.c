@@ -52,6 +52,9 @@ enum test {
 	FIFO_WIDEN_TAIL,
 	FIFO_SYNC_EQUAL,
 	FIFO_SYNC_HIGHER,
+	FIFO_SYNC_MIXED,
+	FIFO_SYNC_MOVABLE,
+	FIFO_SYNC_PROMOTE,
 	FIFO_BURST,
 	RR_PREEMPT_MOVABLE,
 	RR_PREEMPT_OVERLAP,
@@ -88,6 +91,9 @@ static const char * const names[] = {
 	[FIFO_WIDEN_TAIL] = "earlier FIFO tail keeps its turn when made movable",
 	[FIFO_SYNC_EQUAL] = "movable FIFO reader runs alongside an equal FIFO writer",
 	[FIFO_SYNC_HIGHER] = "pinned FIFO writer runs alongside a higher FIFO reader",
+	[FIFO_SYNC_MIXED] = "pinned ordinary writer runs alongside a FIFO reader",
+	[FIFO_SYNC_MOVABLE] = "movable FIFO peers make progress after repeated pipe wakes",
+	[FIFO_SYNC_PROMOTE] = "pipe reader runs when its writer switches to FIFO",
 	[FIFO_BURST] = "second highest FIFO reader runs first on the freed CPU",
 	[RR_PREEMPT_MOVABLE] = "movable FIFO runs after the RR task nearest expiry is preempted",
 	[RR_PREEMPT_OVERLAP] = "overlapping FIFO affinities preserve the earlier RR expiry",
@@ -172,6 +178,8 @@ static int reap(pid_t pid)
 	return status;
 }
 
+#define FIFO_ROUNDS 64
+
 /*
  * Pin before forking. The reader acknowledges setup as an RT task while
  * the writer is still SCHED_OTHER, so it blocks for the request first.
@@ -183,7 +191,7 @@ static void fifo(enum test test)
 {
 	int request[2], reply[2], i;
 	int priority = test == FIFO_HIGHER ? 51 : test == FIFO_EQUAL ? 50 : 20;
-	int rounds = priority == 20 ? 1 : 64;
+	int rounds = priority == 20 ? 1 : FIFO_ROUNDS;
 	char byte = 0;
 	pid_t pid;
 
@@ -402,22 +410,60 @@ static void finish_waiter(struct waiter w)
  * both on target strands the equal-priority reader. A higher-priority
  * reader would preempt the writer and strand it instead.
  */
-static void fifo_sync(int reader_prio)
+static void fifo_sync(enum test test)
 {
 	struct waiter reader;
 
 	check(!pin(target));
-	reader = gated_task(SCHED_FIFO, reader_prio, true);
+	reader = gated_task(SCHED_FIFO, test == FIFO_SYNC_EQUAL ? 50 : 51, true);
 	if (!reader.pid) {
 		shared->step = 1;
 		wait_value(&shared->stop, 1);
 		_exit(KSFT_PASS);
 	}
-	policy(0, SCHED_FIFO, 50);
+	if (test != FIFO_SYNC_MIXED)
+		policy(0, SCHED_FIFO, 50);
 	wake_waiter(reader);
 	shared->stop = 1;
 	wait_value(&shared->step, 1);
 	finish_waiter(reader);
+}
+
+/*
+ * Give both peers the same two CPUs and warm up the synchronous wake path.
+ * After the last write, keep the writer running at FIFO until the reader
+ * replies through shared memory. A blocking read would hide a lost handoff.
+ */
+static void fifo_sync_pair(bool promote)
+{
+	int request[2], reply[2], i;
+	char byte = 0;
+	pid_t pid;
+
+	allow_both(0);
+	if (!promote)
+		policy(0, SCHED_FIFO, 50);
+	check(!pipe(request) && !pipe(reply));
+	pid = spawn();
+	check(pid >= 0);
+	if (!pid) {
+		for (i = 0; i < FIFO_ROUNDS; i++) {
+			check(write(reply[1], &byte, 1) == 1);
+			check(read(request[0], &byte, 1) == 1);
+		}
+		shared->step = 1;
+		wait_value(&shared->stop, 1);
+		_exit(KSFT_PASS);
+	}
+	for (i = 0; i < FIFO_ROUNDS; i++) {
+		check(read(reply[0], &byte, 1) == 1);
+		check(write(request[1], &byte, 1) == 1);
+	}
+	if (promote)
+		policy(0, SCHED_FIFO, 50);
+	wait_value(&shared->step, 1);
+	shared->stop = 1;
+	check(!reap(pid));
 }
 
 /*
@@ -465,8 +511,6 @@ static void fifo_burst(void)
 	check(!reap(blocker));
 	close(fd);
 }
-
-#define FIFO_ROUNDS 64
 
 static struct waiter counting_peer(bool movable)
 {
@@ -1147,8 +1191,11 @@ static void run(enum test test, bool yield_enabled)
 			fifo_mixed_tails();
 		else if (test == FIFO_NARROW_TAIL || test == FIFO_WIDEN_TAIL)
 			fifo_move_tail(test == FIFO_WIDEN_TAIL);
-		else if (test == FIFO_SYNC_EQUAL || test == FIFO_SYNC_HIGHER)
-			fifo_sync(test == FIFO_SYNC_EQUAL ? 50 : 51);
+		else if (test == FIFO_SYNC_EQUAL || test == FIFO_SYNC_HIGHER ||
+			 test == FIFO_SYNC_MIXED)
+			fifo_sync(test);
+		else if (test == FIFO_SYNC_MOVABLE || test == FIFO_SYNC_PROMOTE)
+			fifo_sync_pair(test == FIFO_SYNC_PROMOTE);
 		else if (test == FIFO_BURST)
 			fifo_burst();
 		else if (test == RR_PREEMPT_MOVABLE)
