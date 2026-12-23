@@ -179,8 +179,8 @@ DECLARE_BITMAP(cpu_sched_prio_bitmap, SCHED_LEVELS)		____cacheline_aligned_in_sm
  *   leave: clear mask bit; if the mask reads empty: clear level bit;
  *          mb; set it again if the mask refilled meanwhile
  *
- * A level can still transiently read populated while empty -- scanners find
- * no CPU there and move on -- but not the other way round. Reading before
+ * The bit can disagree with the mask during retirement. RT notification
+ * has a direct rank fallback for this short window. Reading before
  * setting also keeps a locked RMW off this shared line whenever the bit is
  * already set, which on a busy system is nearly always.
  */
@@ -598,29 +598,38 @@ static inline void cpufreq_update_util(struct rq *rq, unsigned int flags)
  * requirements. If tick is needed, lets send the target an IPI to kick it out
  * of nohz mode if necessary.
  */
-static inline void sched_update_tick_dependency(struct rq *rq)
+static noinline void update_full_tick(struct rq *rq)
 {
 	int cpu = cpu_of(rq);
 
-	if (!tick_nohz_full_cpu(cpu))
-		return;
-
+	lockdep_assert_rq_held(rq);
 #ifdef CONFIG_POSIX_TIMERS
-	/* Remote queue notifications can arrive without rq->lock. */
-	guard(rcu)();
-	struct task_struct *curr = rcu_dereference(rq->curr);
-
-	if (curr && rt_task(curr) && task_rlimit(curr, RLIMIT_RTTIME) != RLIM_INFINITY) {
+	if (rt_task(rq->curr) && task_rlimit(rq->curr, RLIMIT_RTTIME) != RLIM_INFINITY) {
 		tick_nohz_dep_set_cpu(cpu, TICK_DEP_BIT_SCHED);
 		return;
 	}
 #endif
 
-	if ((IDLE_TASK_SCHED_PRIO != READ_ONCE(cpu_prio(cpu))) &&
-	    !srq_has_queued(cpu) && is_preempt_list_empty(cpu))
+	if (READ_ONCE(cpu_prio(cpu)) != IDLE_TASK_SCHED_PRIO &&
+	    is_preempt_list_empty(cpu) && !srq_has_queued(cpu)) {
 		tick_nohz_dep_clear_cpu(cpu, TICK_DEP_BIT_SCHED);
-	else
-		tick_nohz_dep_set_cpu(cpu, TICK_DEP_BIT_SCHED);
+		/*
+		 * A remote GRQ producer can set the bit without rq->lock
+		 * after the empty test. Order the clear before rechecking
+		 * its publication. Either the work is visible here or its
+		 * later tick_nohz_dep_set_cpu() wins.
+		 */
+		smp_mb__after_atomic();
+		if (is_preempt_list_empty(cpu) && !srq_has_queued(cpu))
+			return;
+	}
+	tick_nohz_dep_set_cpu(cpu, TICK_DEP_BIT_SCHED);
+}
+
+static __always_inline void sched_update_tick_dependency(struct rq *rq)
+{
+	if (tick_nohz_full_cpu(cpu_of(rq)))
+		update_full_tick(rq);
 }
 #else /* !CONFIG_NO_HZ_FULL: */
 static inline void sched_update_tick_dependency(struct rq *rq) { }
@@ -1442,41 +1451,89 @@ static inline bool is_cpu_allowed(struct task_struct *p, int cpu);
 static inline struct rq *wakeup_rq_trylock(struct task_struct *p, int *kick_cpu);
 static noinline void kick_preempt_cpu(const int cpu);
 
-static __always_inline int queued_task_tick_cpu(struct task_struct *p)
+/* IRQs are off. A concurrent switch refreshes the dependency itself. */
+static inline bool tick_peer_timesliced(int cpu, int prio)
 {
-	int cpu = task_cpu(p);
+	struct task_struct *curr;
 
-	if (cpu < nr_cpu_ids && is_cpu_allowed(p, cpu))
-		return cpu;
+	if (prio >= MIN_SCHED_NORMAL_PRIO)
+		return true;
 
-	for_each_cpu(cpu, p->cpus_ptr)
-		if (is_cpu_allowed(p, cpu))
-			return cpu;
-
-	return nr_cpu_ids;
+	/* FIFO and PI-boosted non-RR tasks never rotate on expiry. */
+	curr = rcu_dereference_sched(cpu_rq(cpu)->curr);
+	return curr && READ_ONCE(curr->policy) == SCHED_RR;
 }
 
-/*
- * A queued task only needs a NO_HZ_FULL tick dependency evaluated when
- * nohz_full is actually in use; don't walk p->cpus_ptr just to feed the
- * no-op case.
- */
-static __always_inline int queued_task_tick_dependency_cpu(struct task_struct *p)
+#ifdef CONFIG_NO_HZ_FULL
+static noinline int queued_task_tick_cpu(struct task_struct *p, const struct cpumask *allowed)
 {
-	if (!tick_nohz_full_enabled())
+	int prev = task_cpu(p), prio = READ_ONCE(p->__sched_prio);
+	int cpu, service = nr_cpu_ids;
+
+	/*
+	 * This is a post-publication hint. A picker may already have taken
+	 * @p. An affinity or priority change republishes and notifies anew.
+	 * The owner supplies a stable mask or a snapshot taken before enqueue.
+	 */
+	if (prio < 0)
 		return nr_cpu_ids;
 
-	return queued_task_tick_cpu(p);
+	/* Preserve locality only if the previous CPU can admit this peer. */
+	if (tick_nohz_full_cpu(prev) && READ_ONCE(cpu_prio(prev)) == prio &&
+	    cpu_active(prev) && cpumask_test_cpu(prev, allowed) && tick_peer_timesliced(prev, prio))
+		return prev;
+
+	for_each_cpu_and(cpu, allowed, tick_nohz_full_mask) {
+		int running = READ_ONCE(cpu_prio(cpu));
+
+		if (!cpu_active(cpu))
+			continue;
+		if (running == prio && tick_peer_timesliced(cpu, prio))
+			return cpu;
+		/* A stronger ordinary rank also offers periodic service. */
+		if (running >= MIN_SCHED_NORMAL_PRIO && running < prio &&
+		    prio < USER_IDLE_SCHED_PRIO)
+			service = cpu;
+	}
+	return service;
 }
 
-static __always_inline void update_queued_task_tick_dependency(int cpu)
+static inline void update_queued_task_tick_dependency(struct task_struct *p,
+						      const struct cpumask *allowed)
 {
+	int cpu;
+
+	if (!tick_nohz_full_enabled())
+		return;
+	cpu = queued_task_tick_cpu(p, allowed);
 	/*
 	 * Only the rq owner may clear a dependency. A stale remote clear
 	 * could undo a concurrent pinned enqueue or a change to RT limits.
 	 */
-	if (cpu < nr_cpu_ids && tick_nohz_full_cpu(cpu) && srq_has_queued(cpu))
+	if (cpu < nr_cpu_ids && srq_has_queued(cpu))
 		tick_nohz_dep_set_cpu(cpu, TICK_DEP_BIT_SCHED);
+}
+#else
+static inline void update_queued_task_tick_dependency(struct task_struct *p,
+						      const struct cpumask *allowed) { }
+#endif
+
+static int srq_remote_target(const struct cpumask *allowed, int cpu, int limit);
+
+/*
+ * Requeues have no pi_lock. After publication a picker can run the task
+ * and an affinity setter can rewrite its mask. IRQs pin our scratch storage
+ * and protect the lifetime of the task, not the contents of its mask.
+ */
+static inline const struct cpumask *requeue_mask(struct task_struct *p)
+{
+	struct rq *rq = this_rq();
+
+	lockdep_assert_irqs_disabled();
+	if (p->nr_cpus_allowed >= nr_cpu_ids)
+		return cpu_possible_mask;
+	cpumask_copy(rq->scratch_mask, &p->cpus_mask);
+	return rq->scratch_mask;
 }
 
 /*
@@ -1488,18 +1545,32 @@ static __always_inline void update_queued_task_tick_dependency(int cpu)
  * a task cannot sit in the grq next to a CPU that went idle concurrently.
  *
  * notify_queued_task() is that look for wakeups. finish_task() and
- * migrate_preempt_task() search for a target before they enqueue, so when
- * that search found nothing they come here after the enqueue: an idle CPU
- * that appeared in between is kicked. Runs with IRQs off, so @p, even if it
- * is picked and exits meanwhile, is not freed underneath (RCU).
+ * migrate_preempt_task() search before enqueue. Even a contended target
+ * does not replace this post-publication check. For RT requeues include
+ * busy CPUs that dropped rank since the initial search, since a lower
+ * FIFO task need never reschedule. IRQs off protect @p's lifetime.
  */
-static __always_inline void kick_idle_for_queued(struct task_struct *p, const int skip)
+static inline void notify_grq(struct task_struct *p,
+					const struct cpumask *allowed, int skip)
 {
-	int cpu;
+	int cpu, prio;
 
+	/* Order publication before checking for newly available CPUs. */
 	smp_mb__after_atomic();
-	for_each_cpu_and(cpu, p->cpus_ptr, sched_idle_mask) {
-		if (cpu != skip && is_cpu_allowed(p, cpu)) {
+	prio = READ_ONCE(p->__sched_prio);
+	if (prio < 0)
+		return;
+	update_queued_task_tick_dependency(p, allowed);
+	/* A fresh wake (no excluded CPU) still needs the busy-rank scan. */
+	if (skip < 0 || unlikely(prio < MIN_SCHED_NORMAL_PRIO) || tick_nohz_full_enabled()) {
+		cpu = srq_remote_target(allowed, skip, SCHED_LEVELS - 1 - prio);
+		if (cpu < nr_cpu_ids)
+			kick_preempt_cpu(cpu);
+		return;
+	}
+	/* Check the mask directly even while its level bit is being retired. */
+	for_each_cpu_and(cpu, allowed, sched_idle_mask) {
+		if (cpu != skip && cpu_active(cpu)) {
 			kick_preempt_cpu(cpu);
 			return;
 		}
@@ -1507,53 +1578,15 @@ static __always_inline void kick_idle_for_queued(struct task_struct *p, const in
 }
 
 /*
- * Kick one idle CPU on behalf of a grq task that srq_bucket_bit_update() saw
- * arrive while its bucket's bit read clear; see there. The task's affinity is
- * unknown here, so any active idle CPU will do: if it cannot run the task,
- * its go-idle scan (wakeup_srq_task()) kicks one that can.
+ * A global picker can already be running @p, even with pi_lock held.
+ * Use the published rank and the affinity protected by pi_lock. Repeating
+ * wakeup placement here would race with changes to boost and migration
+ * state, and could take a blocking lock on a newly pinned runner.
  */
-void srq_kick_idle_cpu(void)
+static inline void notify_queued_task(struct task_struct *p)
 {
-	int cpu, this_cpu = smp_processor_id();
-
-	/* Order the bit's re-set before reading the idle level. */
-	smp_mb__after_atomic();
-	for_each_cpu_and(cpu, sched_idle_mask, cpu_active_mask) {
-		if (cpu != this_cpu) {
-			kick_preempt_cpu(cpu);
-			return;
-		}
-	}
-}
-
-static __always_inline void notify_queued_task(struct task_struct *p)
-{
-	struct rq *rq;
-	int kick_cpu;
-
 	lockdep_assert_held(&p->pi_lock);
-
-	/* Order the grq enqueue before the level scan; see kick_idle_for_queued(). */
-	smp_mb__after_atomic();
-
-	rq = wakeup_rq_trylock(p, &kick_cpu);
-	if (rq) {
-		resched_curr(rq);
-		raw_spin_unlock(&rq->lock);
-		return;
-	}
-
-	/*
-	 * All candidate rq locks were contended; kick the best candidate the
-	 * scan already found instead of rescanning the priority bitmap two
-	 * more times (the historical trylock + kick + tick-cpu triple scan).
-	 */
-	if (kick_cpu < nr_cpu_ids) {
-		resched_cpu(kick_cpu);
-		return;
-	}
-
-	update_queued_task_tick_dependency(queued_task_tick_dependency_cpu(p));
+	notify_grq(p, &p->cpus_mask, -1);
 }
 
 static void block_task(struct rq *rq, struct task_struct *p)
@@ -2081,15 +2114,6 @@ static inline void wakeup_check_affinity(struct task_struct *p)
 	if (unlikely(p->nr_cpus_allowed < nr_cpu_ids &&
 		     !cpumask_intersects(p->cpus_ptr, cpu_active_mask)))
 		select_fallback_rq(task_cpu(p), p);
-}
-
-static inline void __resched_cpu(const int cpu)
-{
-	struct rq *rq = cpu_rq(cpu);
-
-	raw_spin_lock(&rq->lock);
-	resched_curr(rq);
-	raw_spin_unlock(&rq->lock);
 }
 
 /*
@@ -4132,14 +4156,8 @@ static inline void finish_task(struct task_struct *prev, struct rq *rq)
 		} else {
 			struct rq *trq;
 			struct sched_run_queue *srq = rq_srq(rq);
-			int kick_cpu, tick_cpu;
+			int kick_cpu;
 
-			/*
-			 * One pass finds a preemptable target and the kick
-			 * fallback; tick_cpu must be resolved before the
-			 * enqueue publishes @prev (it may be picked, run and
-			 * exit the moment it is visible in the grq).
-			 */
 			trq = __wakeup_rq_trylock(prev, task_sched_prio(prev),
 						  cpu, &kick_cpu);
 			if (trq && !preempt_handoff_ok(prev, trq)) {
@@ -4151,16 +4169,13 @@ static inline void finish_task(struct task_struct *prev, struct rq *rq)
 				preempt_list_add_locked(prev, trq);
 				raw_spin_unlock(&trq->lock);
 			} else {
-				tick_cpu = (kick_cpu < nr_cpu_ids) ?
-					nr_cpu_ids : queued_task_tick_dependency_cpu(prev);
+				const struct cpumask *allowed = requeue_mask(prev);
 
 				srq_enqueue(srq, prev);
 
 				if (kick_cpu < nr_cpu_ids)
 					kick_preempt_cpu(kick_cpu);
-				else
-					kick_idle_for_queued(prev, cpu);
-				update_queued_task_tick_dependency(tick_cpu);
+				notify_grq(prev, allowed, cpu);
 			}
 		}
 	}
@@ -4807,6 +4822,10 @@ static inline void scheduler_task_tick(struct rq *rq)
 		return;
 	if (!task_timesliced(p)) {
 		p->time_slice = sysctl_sched_base_slice;
+		/* A peer can leave a tickless FIFO's queue remotely. */
+		if (cpu_of(rq) == smp_processor_id() && tick_nohz_full_cpu(cpu_of(rq)) &&
+		    is_preempt_list_empty(cpu_of(rq)) && !srq_has_queued(cpu_of(rq)))
+			sched_update_tick_dependency(rq);
 		return;
 	}
 	/* The 1 Hz offloaded tick runs on a housekeeping CPU. */
@@ -5466,8 +5485,9 @@ static DEFINE_PER_CPU(struct irq_work, repair_affinity_work) =
 /* A displaced handoff is movable. Invalid local waiters are handled below. */
 static noinline void migrate_preempt_task(struct task_struct *p, const int cpu)
 {
+	const struct cpumask *allowed;
 	struct rq *rq;
-	int kick_cpu, tick_cpu;
+	int kick_cpu;
 
 	WARN_ON_ONCE(!task_on_rq_preempt(p));
 	WARN_ON_ONCE(READ_ONCE(p->__sched_prio) != -1);
@@ -5484,16 +5504,13 @@ static noinline void migrate_preempt_task(struct task_struct *p, const int cpu)
 		return;
 	}
 
-	tick_cpu = (kick_cpu < nr_cpu_ids) ?
-		nr_cpu_ids : queued_task_tick_dependency_cpu(p);
-
+	allowed = requeue_mask(p);
+	/* This is a requeue. Preserve both sleep state and RT head intent. */
 	WRITE_ONCE(p->on_rq, TASK_ON_RQ_QUEUED);
 	srq_enqueue(&grq, p);
 	if (kick_cpu < nr_cpu_ids)
 		kick_preempt_cpu(kick_cpu);
-	else
-		kick_idle_for_queued(p, cpu);
-	update_queued_task_tick_dependency(tick_cpu);
+	notify_grq(p, allowed, cpu);
 }
 
 static noinline void migrate_disallowed_task(struct task_struct *p, int cpu)
@@ -5621,15 +5638,59 @@ static bool srq_has_remote_level(int cpu, int limit)
 	return false;
 }
 
-static int srq_remote_target(struct task_struct *p, int cpu, int limit)
+static int srq_remote_target(const struct cpumask *allowed, int cpu, int limit)
 {
-	int level, i;
+	int level = SCHED_IDLE_LEVEL + 1, i, rank = SCHED_LEVELS - 1 - limit;
 
-	for_each_set_bit(level, cpu_sched_prio_bitmap, limit)
-		for_each_cpu_and(i, p->cpus_ptr, cpu_sched_prio_mask[level])
-			if (i != cpu && srq_task_allowed(p, i))
+	/* The generic idle mask covers all six topology levels. */
+	for_each_cpu_and(i, allowed, sched_idle_mask)
+		if (i != cpu && cpu_active(i) && READ_ONCE(cpu_prio(i)) == IDLE_TASK_SCHED_PRIO)
+			return i;
+	if (level < limit)
+		for_each_set_bit_from(level, cpu_sched_prio_bitmap, limit)
+			for_each_cpu_and(i, allowed, cpu_sched_prio_mask[level])
+				if (i != cpu && cpu_active(i) && READ_ONCE(cpu_prio(i)) > rank)
+					return i;
+
+	/*
+	 * Level retirement may transiently hide a lower FIFO or a CPU
+	 * running without a tick. Both need an explicit notification.
+	 */
+	if (unlikely(rank < MIN_SCHED_NORMAL_PRIO)) {
+		for_each_cpu(i, allowed)
+			if (i != cpu && READ_ONCE(cpu_prio(i)) > rank && cpu_active(i))
 				return i;
+#ifdef CONFIG_NO_HZ_FULL
+	} else if (tick_nohz_full_enabled()) {
+		for_each_cpu_and(i, allowed, tick_nohz_full_mask)
+			if (i != cpu && READ_ONCE(cpu_prio(i)) > rank && cpu_active(i))
+				return i;
+#endif
+	}
+
 	return nr_cpu_ids;
+}
+
+/*
+ * A pick or tick check can miss a bucket between clear and reannouncement.
+ * Removers are excluded by the bucket lock and producers only prepend.
+ * Recheck the late arrivals themselves, including non-idle targets.
+ */
+void srq_notify_refill(struct sched_run_queue *srq, int idx)
+{
+	struct task_struct *p;
+	int limit = SCHED_LEVELS - 1 - idx;
+
+	lockdep_assert_held(&srq->bucket[idx].lock);
+	/* Publish the restored bit before looking for a target. */
+	smp_mb__after_atomic();
+	llist_for_each_entry(p, READ_ONCE(srq->arrivals[idx].head.first), pq_node) {
+		int cpu = srq_remote_target(&p->cpus_mask, -1, limit);
+
+		if (cpu < nr_cpu_ids)
+			kick_preempt_cpu(cpu);
+		update_queued_task_tick_dependency(p, &p->cpus_mask);
+	}
 }
 
 /*
@@ -5671,7 +5732,7 @@ static bool wakeup_srq_task(int cpu)
 			if (!local && srq_task_allowed(p, cpu))
 				local = true;
 			if (remote && kick_cpu >= nr_cpu_ids)
-				kick_cpu = srq_remote_target(p, cpu, limit);
+				kick_cpu = srq_remote_target(&p->cpus_mask, cpu, limit);
 			if (local && (!remote || kick_cpu < nr_cpu_ids))
 				break;
 		}
@@ -5856,7 +5917,7 @@ static struct task_struct *pick_range(struct rq *rq, struct task_struct *incomin
  */
 #define BMQ_SERVICE_INTERVAL	8
 
-static struct task_struct *pick_next_task(int cpu, struct rq *rq, int expired)
+static struct task_struct *pick_next_task(int cpu, struct rq *rq, int expired, bool *service)
 {
 	struct alt_local_queue *q = &rq->local;
 	struct task_struct *idle = rq->idle, *next, *incoming;
@@ -5884,6 +5945,7 @@ repick:
 		if (!next && start != MIN_SCHED_NORMAL_PRIO)
 			next = pick_range(rq, incoming, MIN_SCHED_NORMAL_PRIO, start, true);
 		if (next && task_sched_prio(next) >= MIN_SCHED_NORMAL_PRIO) {
+			*service = true;
 			q->fair_cursor = task_sched_prio(next) + 1;
 			if (q->fair_cursor >= USER_IDLE_SCHED_PRIO)
 				q->fair_cursor = MIN_SCHED_NORMAL_PRIO;
@@ -5924,7 +5986,7 @@ repick:
 			/*
 			 * Publish the idle level before the last look at the grq
 			 * -- this CPU's half of the handshake described at
-			 * kick_idle_for_queued(). Looking first and publishing
+			 * notify_grq(). Looking first and publishing
 			 * afterwards, from __schedule(), let a concurrent
 			 * enqueuer's post-enqueue scan miss this CPU while this
 			 * check missed the task: the task stayed queued next to
@@ -6099,6 +6161,27 @@ static bool try_to_block_task(struct rq *rq, struct task_struct *p,
 }
 
 /*
+ * A waker can miss a CPU while its old rank is still advertised or
+ * between levels. Publish the rank before checking the GRQ again, paired
+ * with notify_queued_task(). No need to check equal ranks here. During
+ * an ordinary service turn only RT work can preempt that decision.
+ */
+static __always_inline void publish_next_rank(struct rq *rq, int cpu,
+					      struct task_struct *next, bool service)
+{
+	int prio = task_sched_prio(next);
+
+	if (update_sched_cpu_prio(cpu, prio) && next != rq->idle) {
+		/* Pair the rank publication with the producer's GRQ enqueue. */
+		smp_mb__after_atomic();
+		if (service)
+			prio = min(prio, MIN_SCHED_NORMAL_PRIO);
+		if (srq_has_below(cpu, prio))
+			resched_curr(rq);
+	}
+}
+
+/*
  * schedule() is the main scheduler function.
  *
  * The main means of driving the scheduler and thus entering this function are:
@@ -6145,7 +6228,7 @@ static void __sched notrace __schedule(int sched_mode)
 	 * as a preemption by schedule_debug() and RCU.
 	 */
 	bool preempt = sched_mode > SM_NONE;
-	bool is_switch = false;
+	bool is_switch = false, service = false;
 	unsigned long *switch_count;
 	unsigned long prev_state;
 	struct rq *rq;
@@ -6223,9 +6306,8 @@ static void __sched notrace __schedule(int sched_mode)
 	 */
 	if (rq->block)
 		sched_task_sleep(prev, rq);
-	next = pick_next_task(cpu, rq, expired);
+	next = pick_next_task(cpu, rq, expired, &service);
 picked:
-	sched_update_tick_dependency(rq);
 	clear_tsk_need_resched(prev);
 	clear_preempt_need_resched();
 	rq->last_seen_need_resched_ns = 0;
@@ -6282,7 +6364,7 @@ picked:
 
 		trace_sched_switch(preempt, prev, next, prev_state);
 
-		update_sched_cpu_prio(cpu, task_sched_prio(next));
+		publish_next_rank(rq, cpu, next, service);
 
 		/* Also unlocks the rq: */
 		rq = context_switch(rq, prev, next);
@@ -6297,8 +6379,9 @@ picked:
 		 * handshake, never here.
 		 */
 		rq->yielded = false;
-		if (next != rq->idle)
-			update_sched_cpu_prio(cpu, task_sched_prio(next));
+		publish_next_rank(rq, cpu, next, service);
+		/* A switch updates this in finish_task(), after requeueing prev. */
+		sched_update_tick_dependency(rq);
 		__balance_callbacks(rq);
 		hrtick_schedule_exit(rq);
 		raw_spin_unlock_irq(&rq->lock);
@@ -8765,7 +8848,8 @@ void sched_change_end(struct sched_change_ctx *ctx)
 
 	/* A detached GRQ task will be re-placed by __task_modify_unlock(). */
 	if (ctx->running) {
-		update_sched_cpu_prio(cpu, prio);
+		if (update_sched_cpu_prio(cpu, prio))
+			smp_mb__after_atomic(); /* Publish the rank before testing the GRQ. */
 		if (!is_preempt_list_empty(cpu) || srq_has_below(cpu, prio))
 			resched_curr(rq);
 		sched_update_tick_dependency(rq);

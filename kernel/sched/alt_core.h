@@ -169,7 +169,7 @@ bool srq_bucket_empty(struct sched_run_queue *srq, const int idx)
 	       llist_empty(&srq->arrivals[idx].head);
 }
 
-extern void srq_kick_idle_cpu(void);
+void srq_notify_refill(struct sched_run_queue *srq, int idx);
 
 static inline void srq_count_enqueue(void)
 {
@@ -210,20 +210,20 @@ static inline void srq_clear_misses(struct sched_run_queue *srq, int idx)
  * The dance briefly shows a populated bucket as empty. A CPU entering idle
  * that consulted srq_has_queued() in that window left without the late
  * arrival, possibly after the enqueuer's own level scan had passed it over
- * (it was not idle yet), so whoever re-sets the bit kicks an idle CPU for it.
+ * (it was not idle yet), so reannounce to an eligible CPU when the bit is restored.
  * The window is a few instructions wide; this is rare.
  */
 static __always_inline
 void srq_bucket_bit_update(struct sched_run_queue *srq, const int idx)
 {
-	if (!srq_bucket_empty(srq, idx))
+	if (!srq_bucket_empty(srq, idx) || !test_bit(idx, srq->bitmap))
 		return;
 
 	clear_bit(idx, srq->bitmap);
 	smp_mb__after_atomic();
 	if (!llist_empty(&srq->arrivals[idx].head)) {
 		set_bit(idx, srq->bitmap);
-		srq_kick_idle_cpu();
+		srq_notify_refill(srq, idx);
 	}
 }
 
