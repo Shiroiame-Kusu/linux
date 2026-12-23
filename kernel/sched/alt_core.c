@@ -1216,13 +1216,6 @@ unsigned long wait_task_inactive(struct task_struct *p, unsigned int match_state
  * Use HR-timers to deliver accurate preemption points.
  */
 
-enum {
-	HRTICK_SCHED_NONE		= 0,
-	HRTICK_SCHED_DEFER		= BIT(1),
-	HRTICK_SCHED_START		= BIT(2),
-	HRTICK_SCHED_REARM_HRTIMER	= BIT(3)
-};
-
 static void __used hrtick_clear(struct rq *rq)
 {
 	if (hrtimer_active(&rq->hrtick_timer))
@@ -1246,21 +1239,9 @@ static enum hrtimer_restart hrtick(struct hrtimer *timer)
 	return HRTIMER_NORESTART;
 }
 
-/*
- * Use hrtick when:
- *  - enabled by features
- *  - hrtimer is actually high res
- */
-static inline int hrtick_enabled(struct rq *rq)
+static inline bool hrtick_enabled(struct rq *rq)
 {
-	/**
-	 * Alt schedule FW doesn't support sched_feat yet
-	if (!sched_feat(HRTICK))
-		return 0;
-	*/
-	if (!cpu_active(cpu_of(rq)))
-		return 0;
-	return hrtimer_highres_enabled();
+	return cpu_active(cpu_of(rq)) && hrtimer_highres_enabled();
 }
 
 static inline bool hrtick_needs_rearm(struct hrtimer *timer, ktime_t expires)
@@ -1274,112 +1255,70 @@ static inline bool hrtick_needs_rearm(struct hrtimer *timer, ktime_t expires)
 		abs(expires - hrtimer_get_expires(timer)) > 5000;
 }
 
-static void hrtick_cond_restart(struct rq *rq)
+/* Both fork and schedule exit hold this CPU's rq lock with IRQs off. */
+static inline void hrtick_start(struct rq *rq, s64 delay)
 {
 	struct hrtimer *timer = &rq->hrtick_timer;
-	ktime_t time = rq->hrtick_time;
+	ktime_t time;
 
+	/* Avoid a storm of timer interrupts on very short slices. */
+	time = ktime_add_ns(ktime_get(), max_t(s64, delay, 10000));
 	if (hrtick_needs_rearm(timer, time))
 		hrtimer_start(timer, time, HRTIMER_MODE_ABS_PINNED_HARD);
 }
 
-/*
- * called from hardirq (IPI) context
- */
-static void __hrtick_start(void *arg)
-{
-	struct rq *rq = arg;
-
-	raw_spin_lock(&rq->lock);
-	hrtick_cond_restart(rq);
-	raw_spin_unlock(&rq->lock);
-}
-
-/*
- * Called to set the hrtick timer state.
- *
- * called with rq->lock held and IRQs disabled
- */
-static inline void hrtick_start(struct rq *rq, u64 delay)
-{
-	s64 delta;
-
-	/*
-	 * Don't schedule slices shorter than 10000ns, that just
-	 * doesn't make sense and can cause timer DoS.
-	 */
-	delta = max_t(s64, delay, 10000LL);
-
-	/*
-	 * If this is in the middle of schedule() only note the delay and
-	 * let hrtick_schedule_exit() deal with it. The request must be
-	 * recorded unconditionally (not just when hrtick_needs_rearm()):
-	 * hrtick_schedule_exit() cancels any queued timer no START was
-	 * recorded for, so an early return here would get a still-wanted
-	 * expiry cancelled. The exit path re-evaluates hrtick_needs_rearm()
-	 * anyway, and doing the ktime_get() once there is cheaper than
-	 * once in each.
-	 */
-	if (rq->hrtick_sched) {
-		rq->hrtick_sched |= HRTICK_SCHED_START;
-		rq->hrtick_delay = delta;
-		return;
-	}
-
-	rq->hrtick_time = ktime_add_ns(ktime_get(), delta);
-	if (!hrtick_needs_rearm(&rq->hrtick_timer, rq->hrtick_time))
-		return;
-
-	if (rq == this_rq())
-		hrtimer_start(&rq->hrtick_timer, rq->hrtick_time, HRTIMER_MODE_ABS_PINNED_HARD);
-	else
-		smp_call_function_single_async(cpu_of(rq), &rq->hrtick_csd);
-}
-
 static inline void hrtick_schedule_enter(struct rq *rq)
 {
-	rq->hrtick_sched = HRTICK_SCHED_DEFER;
-	if (hrtimer_test_and_clear_rearm_deferred())
-		rq->hrtick_sched |= HRTICK_SCHED_REARM_HRTIMER;
+	rq->hrtick_rearm = hrtimer_test_and_clear_rearm_deferred();
 }
 
-static inline void hrtick_schedule_exit(struct rq *rq)
+static noinline bool hrtick_has_peer(struct rq *rq, struct task_struct *next)
 {
-	if (rq->hrtick_sched & HRTICK_SCHED_START) {
-		rq->hrtick_time = ktime_add_ns(ktime_get(), rq->hrtick_delay);
-		hrtick_cond_restart(rq);
+	int cpu = cpu_of(rq);
+	int prio;
+
+	if (next == rq->idle || !task_timesliced(next) || !hrtick_enabled(rq))
+		return false;
+	if (!llist_empty(per_cpu_ptr(&preempt_list, cpu)))
+		return true;
+
+	/* RR keeps its rank on expiry. Ordinary tasks can rotate ranks. */
+	prio = task_sched_prio(next);
+	if (rq->local.nr && (!rt_task(next) || rq->local.best <= prio))
+		return true;
+	return srq_has_below(cpu, prio + 1);
+}
+
+static __always_inline void hrtick_schedule_exit(struct rq *rq)
+{
+	struct task_struct *next = rq->curr;
+
+	/*
+	 * Decide after finish_task() has placed the outgoing task. It can
+	 * be the only peer of a short-slice RR winner. Keep tick precision
+	 * for longer slices and for sleepers with nobody waiting, avoiding
+	 * a timer start and cancellation on each blocking handoff.
+	 */
+	if (next->time_slice < (s64)TICK_NSEC && hrtick_has_peer(rq, next)) {
+		hrtick_start(rq, next->time_slice);
 	} else if (hrtimer_is_queued(&rq->hrtick_timer)) {
 		/*
-		 * A queued expiry that no START was recorded for this pass
-		 * belongs to a previous pick (sub-tick slice of a task that
-		 * blocked or was switched out) or to a CPU going idle; left
-		 * queued it would fire a spurious resched. No need for
-		 * hrtimer_is_active(): the timer is CPU local and interrupts
-		 * are disabled, so the callback cannot be running, the queued
-		 * state is valid and the cancel is a cheap dequeue.
+		 * Discard an expiry left over from a previous pick. With
+		 * interrupts disabled the local callback cannot be running.
 		 */
 		hrtimer_cancel(&rq->hrtick_timer);
 	}
 
-	if (rq->hrtick_sched & HRTICK_SCHED_REARM_HRTIMER)
+	if (rq->hrtick_rearm)
 		__hrtimer_rearm_deferred();
-
-	rq->hrtick_sched = HRTICK_SCHED_NONE;
 }
 
 static void hrtick_rq_init(struct rq *rq)
 {
-	INIT_CSD(&rq->hrtick_csd, __hrtick_start, rq);
-	rq->hrtick_sched = HRTICK_SCHED_NONE;
 	hrtimer_setup(&rq->hrtick_timer, hrtick, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_REL_HARD | HRTIMER_MODE_LAZY_REARM);
 }
 #else	/* !CONFIG_SCHED_HRTICK: */
-static inline int hrtick_enabled(struct rq *rq)
-{
-	return 0;
-}
-
 static inline void hrtick_clear(struct rq *rq)
 {
 }
@@ -5817,33 +5756,6 @@ repick:
 		return idle;
 	}
 picked:
-#ifdef CONFIG_SCHED_HRTICK
-	/*
-	 * Only slices shorter than a tick period need a high-resolution
-	 * expiry; anything longer is expired by the regular tick with at
-	 * most one period of error (the same quantization mainline runs
-	 * with, HRTICK being default-off there). Arming here for every
-	 * pick cost a ktime_get() plus, on each slice renewal, a hrtimer
-	 * reprogram and an extra timer interrupt duplicating the tick's
-	 * job. Stale sub-tick expiries left queued by this gate are
-	 * cancelled in hrtick_schedule_exit().
-	 *
-	 * With HZ=1000 and the 1<<20 ns base slice, "shorter than a tick"
-	 * is any slice 48.6 us into its life, i.e. nearly every pick of a
-	 * task that sleeps and wakes; and such a task nearly always blocks
-	 * first, so the timer is started here only to be cancelled at the
-	 * next switch (3.4% of all cycles in a pinned pipe ping-pong). A
-	 * precise expiry only matters to whoever would take over at it --
-	 * a grq task no worse than @next (expiry admits equals) or a task
-	 * parked on this CPU's preempt_list -- so without one, leave the
-	 * expiry to the tick. A peer arriving later gets tick precision.
-	 */
-	if (next->time_slice < (s64)TICK_NSEC && task_timesliced(next) &&
-	    hrtick_enabled(rq) &&
-	    (srq_has_below(cpu, task_sched_prio(next) + 1) ||
-	     !is_preempt_list_empty(cpu)))
-		hrtick_start(rq, next->time_slice);
-#endif
 	/*printk(KERN_INFO "sched: choose_next_task(%d) next %px\n", cpu, next);*/
 	return next;
 }
