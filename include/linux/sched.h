@@ -910,8 +910,13 @@ struct task_struct {
 #endif /* CONFIG_SCHED_BMQ */
 	/* Allowed on every CPU when queued in the grq, see SRQ_ENQUEUE_TASK(). */
 	bool				pq_any_cpu;
+	bool				pq_rt_head;	/* RT turn retained across placement */
 	s16				local_prio;	/* -1 outside the pinned FIFO */
-	u64				last_ran;
+	union {
+		u64			last_ran;
+		/* Runnable waiter: enqueue timestamp or per-rank RT order. */
+		u64			pq_order;
+	};
 	s64				time_slice;
 #ifdef CONFIG_SCHED_PDS
 	u64				deadline;

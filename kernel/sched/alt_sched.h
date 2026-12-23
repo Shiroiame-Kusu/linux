@@ -152,7 +152,6 @@ static_assert(WF_TTWU == SD_BALANCE_WAKE);
 /* Pinned residents are serialized by rq->lock. Remote ingress stays lockless. */
 struct alt_local_queue {
 	DECLARE_BITMAP(bitmap, SCHED_QUEUE_BITS);
-	DECLARE_BITMAP(won_tie, SCHED_QUEUE_BITS);
 	unsigned int nr;
 	unsigned int best;
 	unsigned int fair_slices;
@@ -182,7 +181,7 @@ struct rq {
 	struct task_struct		*stop;
 	struct mm_struct		*prev_mm;
 	bool				block;
-	/* The current task called sched_yield(); consumed by check_curr(). */
+	/* Explicit yield or exhausted RR turn, until prev has been requeued. */
 	bool				yielded;
 	/*
 	 * Set by pick_next_task() for finish_task() when the current task's
@@ -521,6 +520,8 @@ struct srq_bucket {
  */
 struct srq_arrivals {
 	struct llist_head	head;
+	/* Per-rank order shared by pinned and movable RT waiters. */
+	atomic64_t		rt_order;
 } ____cacheline_aligned;
 
 struct sched_run_queue {
@@ -1111,11 +1112,11 @@ queue_balance_callback(struct rq *rq,
  * the task's queueing state is idempotent across the operation.
  */
 struct sched_change_ctx {
-	u64			prio;
 	struct task_struct	*p;
 	int			flags;
 	bool			queued;
 	bool			running;
+	u8			rank;
 };
 
 struct sched_change_ctx *sched_change_begin(struct task_struct *p, unsigned int flags);
