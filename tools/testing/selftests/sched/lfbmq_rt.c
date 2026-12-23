@@ -6,8 +6,9 @@
  *     LFBMQ_RT_DISPOSABLE_VM=1 ./lfbmq_rt
  *
  * Boot with nohz_full=<last CPU> to also exercise stopped-tick wakeups.
- * The controller stays on the first allowed CPU. Only its descendants
- * run at RT priority, all on the last allowed CPU.
+ * The interrupted-turn and FIFO service tests need kernel.yield_type != 0.
+ * The controller stays on the first allowed CPU. Its descendants run on
+ * the last CPU, plus the penultimate CPU for the movable tests (3+ CPUs).
  */
 #define _GNU_SOURCE
 #include <sched.h>
@@ -28,6 +29,22 @@ enum test {
 	FIFO_PROMOTE,
 	FIFO_DEMOTE,
 	RR_ROTATE,
+	RT_INTERVAL,
+	FIFO_RESUME,
+	RR_RESUME,
+	FIFO_ORDER,
+	FIFO_RESUME_MOVABLE,
+	RR_RESUME_MOVABLE,
+	FIFO_ORDER_MOVABLE,
+	FIFO_RESUME_OVER_PINNED,
+	RR_RESUME_OVER_PINNED,
+	FIFO_LOWER_OVER_PINNED,
+	FIFO_RESUME_OVER_MOVABLE,
+	RR_RESUME_OVER_MOVABLE,
+	FIFO_LOWER_OVER_MOVABLE,
+	FIFO_TAKEOVER,
+	FIFO_REORDER,
+	RR_WAKE_MOVABLE,
 	TIMER_SLACK,
 	RT_LIMIT,
 	RT_PRLIMIT,
@@ -39,6 +56,22 @@ static const char * const names[] = {
 	[FIFO_PROMOTE]	= "raising a queued FIFO task preempts current",
 	[FIFO_DEMOTE]	= "lowering current admits a queued FIFO task",
 	[RR_ROTATE]	= "equal RR peers both regain the CPU",
+	[RT_INTERVAL]	= "FIFO has no interval and RR has a positive interval",
+	[FIFO_RESUME]	= "pinned FIFO resumes its interrupted turn",
+	[RR_RESUME]	= "pinned RR resumes its unspent turn",
+	[FIFO_ORDER]	= "pinned RT order after policy, priority and affinity updates",
+	[FIFO_RESUME_MOVABLE] = "movable FIFO resumes its interrupted turn",
+	[RR_RESUME_MOVABLE] = "movable RR resumes its unspent turn",
+	[FIFO_ORDER_MOVABLE] = "movable RT order after policy, priority and affinity updates",
+	[FIFO_RESUME_OVER_PINNED] = "movable FIFO resumes before a pinned peer",
+	[RR_RESUME_OVER_PINNED] = "movable RR resumes before a pinned peer",
+	[FIFO_LOWER_OVER_PINNED] = "movable FIFO lowered to 50 precedes pinned tail and head",
+	[FIFO_RESUME_OVER_MOVABLE] = "pinned FIFO resumes before a movable peer",
+	[RR_RESUME_OVER_MOVABLE] = "pinned RR resumes before a movable peer",
+	[FIFO_LOWER_OVER_MOVABLE] = "pinned FIFO lowered to 50 precedes movable tail and head",
+	[FIFO_TAKEOVER] = "pinned FIFO gets turns after remote takeovers",
+	[FIFO_REORDER] = "movable FIFO gets turns across pinned priority changes",
+	[RR_WAKE_MOVABLE] = "RR peer wakes while its previous CPU runs FIFO",
 	[TIMER_SLACK]	= "RT timer slack and reset on fork",
 	[RT_LIMIT]	= "RLIMIT_RTTIME soft and hard limits",
 	[RT_PRLIMIT]	= "prlimit on a running FIFO task",
@@ -47,8 +80,12 @@ static const char * const names[] = {
 static struct {
 	atomic_int step;
 	atomic_int soft;
+	atomic_int busy;
+	atomic_int first;
+	atomic_int turns;
+	atomic_int stop;
 } *shared;
-static int target;
+static int target, spare = -1;
 
 /* All checks below run in children. Keep TAP output in the controller. */
 #define check(cond) do {						\
@@ -74,6 +111,16 @@ static int pin(int cpu)
 	CPU_ZERO(&mask);
 	CPU_SET(cpu, &mask);
 	return sched_setaffinity(0, sizeof(mask), &mask);
+}
+
+static void allow_both(pid_t pid)
+{
+	cpu_set_t mask;
+
+	CPU_ZERO(&mask);
+	CPU_SET(target, &mask);
+	CPU_SET(spare, &mask);
+	check(!sched_setaffinity(pid, sizeof(mask), &mask));
 }
 
 static void policy(pid_t pid, int which, int priority)
@@ -148,23 +195,48 @@ static void fifo(enum test test)
 	check(reap(pid) == 0);
 }
 
-static void wait_step(int step)
+static void wait_value(atomic_int *flag, int value)
 {
 	int64_t end = now_ms() + 500;
 
-	/* Neither RR peer may block or yield to pass this test. */
-	while (shared->step != step)
+	while (*flag != value)
 		check(now_ms() < end);
 }
 
-static void rr(void)
+/* Keep both CPUs eligible, but leave only target available to these peers. */
+static pid_t occupy_spare(void)
+{
+	pid_t pid = spawn();
+	int64_t end;
+
+	check(pid >= 0);
+	if (!pid) {
+		check(!pin(spare));
+		policy(0, SCHED_FIFO, 90);
+		end = now_ms() + 3000;
+		shared->busy = 1;
+		while (shared->busy)
+			check(now_ms() < end);
+		_exit(KSFT_PASS);
+	}
+	wait_value(&shared->busy, 1);
+	return pid;
+}
+
+static void release_spare(pid_t pid)
+{
+	shared->busy = 0;
+	check(reap(pid) == 0);
+}
+
+static void rr(bool movable)
 {
 	int gate[2], ready[2];
 	int64_t start;
 	char byte = 0;
-	pid_t pid;
+	pid_t pid, blocker = 0;
 
-	check(!pin(target));
+	check(!pin(movable ? spare : target));
 	check(!pipe(gate) && !pipe(ready));
 	pid = spawn();
 	check(pid >= 0);
@@ -173,19 +245,387 @@ static void rr(void)
 		check(write(ready[1], &byte, 1) == 1);
 		check(read(gate[0], &byte, 1) == 1);
 		shared->step = 1;
-		wait_step(2);
+		/* Neither RR peer may block or yield to pass this test. */
+		wait_value(&shared->step, 2);
 		_exit(KSFT_PASS);
 	}
 	check(read(ready[0], &byte, 1) == 1);
+	if (movable) {
+		/* The sleeper last ran on spare, not the full-dynticks CPU. */
+		check(!pin(target));
+		allow_both(pid);
+		blocker = occupy_spare();
+	}
 	policy(0, SCHED_RR, 50);
 	/* Let a full-dynticks CPU stop its tick before waking the peer. */
 	start = now_ms();
 	while (now_ms() - start < 50)
 		;
+	start = now_ms();
 	check(write(gate[1], &byte, 1) == 1);
-	wait_step(1);
+	wait_value(&shared->step, 1);
+	if (movable)
+		check(now_ms() - start < 100);
 	shared->step = 2;
 	check(reap(pid) == 0);
+	if (movable)
+		release_spare(blocker);
+}
+
+static int64_t interval_ns(void)
+{
+	struct timespec ts;
+
+	check(!sched_rr_get_interval(0, &ts));
+	return ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+static void rt_interval(void)
+{
+	check(!pin(target));
+	policy(0, SCHED_FIFO, 50);
+	check(!interval_ns());
+	policy(0, SCHED_RR, 50);
+	check(interval_ns() > 0);
+}
+
+static int64_t runtime_ns(clockid_t clock)
+{
+	struct timespec ts;
+
+	check(!clock_gettime(clock, &ts));
+	return ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+struct waiter {
+	pid_t pid;
+	int gate;
+};
+
+/*
+ * The parent is pinned at normal priority. Each child runs on that CPU
+ * at RT priority until it blocks, before the parent can widen its affinity.
+ * Like fork(), return a zero pid in the child, here after wake_waiter().
+ */
+static struct waiter gated_task(int which, int priority, bool movable)
+{
+	int gate[2], ready[2];
+	char byte = 0;
+	pid_t pid;
+
+	check(!pipe(gate) && !pipe(ready));
+	pid = spawn();
+	check(pid >= 0);
+	if (!pid) {
+		policy(0, which, priority);
+		check(write(ready[1], &byte, 1) == 1);
+		check(read(gate[0], &byte, 1) == 1);
+		return (struct waiter){ 0 };
+	}
+	close(gate[0]);
+	close(ready[1]);
+	check(read(ready[0], &byte, 1) == 1);
+	close(ready[0]);
+	if (movable)
+		allow_both(pid);
+	return (struct waiter){ pid, gate[1] };
+}
+
+static struct waiter waiter(int which, int priority, int id, bool movable)
+{
+	struct waiter w = gated_task(which, priority, movable);
+	int none = 0;
+
+	if (w.pid)
+		return w;
+	if (id)
+		atomic_compare_exchange_strong(&shared->first, &none, id);
+	else
+		shared->step = 1;
+	_exit(KSFT_PASS);
+}
+
+static void wake_waiter(struct waiter w)
+{
+	char byte = 0;
+
+	check(write(w.gate, &byte, 1) == 1);
+}
+
+static void finish_waiter(struct waiter w)
+{
+	check(!reap(w.pid));
+	close(w.gate);
+}
+
+#define FIFO_ROUNDS 64
+
+static struct waiter counting_peer(bool movable)
+{
+	struct waiter w = gated_task(SCHED_FIFO, 50, movable);
+
+	if (w.pid)
+		return w;
+	while (!shared->stop) {
+		shared->turns++;
+		check(!sched_yield());
+	}
+	_exit(KSFT_PASS);
+}
+
+/*
+ * A movable FIFO worker wakes its higher-priority parent on target. Let
+ * spare take the interrupted head, then block the parent again. The other
+ * movable worker and a pinned peer now contend as tails on target. Keep
+ * the interrupted worker on spare until its partner has run on target.
+ */
+static void fifo_takeover(void)
+{
+	struct waiter holder, pinned, worker[2];
+	int notify[2], i, start, turns;
+	char byte = 0;
+
+	check(!pin(spare));
+	holder = gated_task(SCHED_FIFO, 50, false);
+	if (!holder.pid) {
+		while (!shared->stop) {
+			shared->busy = 1;
+			wait_value(&shared->busy, 0);
+			check(!sched_yield());
+		}
+		_exit(KSFT_PASS);
+	}
+
+	check(!pin(target));
+	wake_waiter(holder);
+	wait_value(&shared->busy, 1);
+	pinned = counting_peer(false);
+	check(!pipe(notify));
+	for (i = 0; i < 2; i++) {
+		worker[i] = gated_task(SCHED_FIFO, 50, true);
+		if (worker[i].pid)
+			continue;
+		while (!shared->stop) {
+			check(sched_getcpu() == target);
+			/* Return spare to its holder before creating a new head. */
+			shared->step = 0;
+			wait_value(&shared->busy, 1);
+			check(write(notify[1], &byte, 1) == 1);
+			if (shared->stop)
+				break;
+			check(sched_getcpu() == spare);
+			shared->step = 1;
+			wait_value(&shared->step, 0);
+			check(!sched_yield());
+		}
+		_exit(KSFT_PASS);
+	}
+
+	policy(0, SCHED_FIFO, 80);
+	wake_waiter(pinned);
+	wake_waiter(worker[0]);
+	wake_waiter(worker[1]);
+	check(read(notify[0], &byte, 1) == 1);
+	start = shared->turns;	/* Exclude a possible startup turn. */
+	for (i = 0; i < FIFO_ROUNDS; i++) {
+		shared->busy = 0;
+		wait_value(&shared->step, 1);
+		check(read(notify[0], &byte, 1) == 1);
+	}
+	turns = shared->turns - start;
+	shared->stop = 1;
+	shared->busy = 0;
+	finish_waiter(holder);
+	finish_waiter(pinned);
+	finish_waiter(worker[0]);
+	finish_waiter(worker[1]);
+	ksft_print_msg("%d pinned turns in %d remote takeovers\n", turns, FIFO_ROUNDS);
+	check(turns > 0);
+}
+
+/* Move a queued FIFO 55 task to the head of 50, then to its tail. */
+static void head_to_tail(pid_t pid)
+{
+	policy(pid, SCHED_FIFO, 50);
+	policy(pid, SCHED_FIFO, 45);
+	policy(pid, SCHED_FIFO, 50);
+}
+
+/*
+ * Each pinned worker reorders its queued peer without letting it run.
+ * The temporary head must not cost the continuously queued movable peer
+ * its turn on every yield.
+ */
+static void fifo_reorder(void)
+{
+	struct waiter peer, movable;
+	pid_t other = getpid(), blocker = 0;
+
+	check(!pin(target));
+	movable = counting_peer(true);
+	peer = gated_task(SCHED_FIFO, 50, false);
+	if (peer.pid) {
+		other = peer.pid;
+		blocker = occupy_spare();
+		policy(0, SCHED_FIFO, 50);
+		wake_waiter(peer);
+		wake_waiter(movable);
+	}
+	while (shared->step < FIFO_ROUNDS) {
+		policy(0, SCHED_FIFO, 80);
+		policy(other, SCHED_FIFO, 55);
+		head_to_tail(other);
+		policy(0, SCHED_FIFO, 50);
+		shared->step++;
+		check(!sched_yield());
+	}
+	shared->stop = 1;
+	if (!peer.pid)
+		_exit(KSFT_PASS);
+	finish_waiter(peer);
+	finish_waiter(movable);
+	release_spare(blocker);
+	ksft_print_msg("%d movable turns in %d pinned turns\n", shared->turns, FIFO_ROUNDS);
+	check(shared->turns > 0);
+}
+
+static bool resume_trial(int which, bool movable, bool peer_movable)
+{
+	struct waiter peer, high;
+	int64_t start, slice, peer_start = 0;
+	clockid_t peer_clock = 0;
+	int first;
+	bool unspent;
+
+	shared->first = 0;
+	shared->step = 0;
+	peer = waiter(which, 50, 1, peer_movable);
+	high = waiter(SCHED_FIFO, 80, 0, false);
+	if (which == SCHED_RR) {
+		check(!clock_getcpuclockid(peer.pid, &peer_clock));
+		peer_start = runtime_ns(peer_clock);
+	}
+	if (movable)
+		allow_both(0);
+	policy(0, which, 50);
+	slice = interval_ns();
+	start = runtime_ns(CLOCK_THREAD_CPUTIME_ID);
+	check(!sched_yield());
+	wake_waiter(peer);
+	wake_waiter(high);
+	first = shared->first;
+	check(shared->step == 1);
+	/* An expired quantum would legitimately put the peer first. */
+	unspent = which == SCHED_FIFO || runtime_ns(CLOCK_THREAD_CPUTIME_ID) - start < slice / 2;
+	if (unspent)
+		check(!first);
+	check(!sched_yield());
+	/*
+	 * An RR peer can exhaust a short remaining quantum in read(),
+	 * before it publishes the user-space acknowledgment. It must
+	 * have received CPU time since leaving the blocked state.
+	 */
+	if (!shared->first)
+		check(which == SCHED_RR && runtime_ns(peer_clock) > peer_start);
+	finish_waiter(high);
+	finish_waiter(peer);
+	check(shared->first == 1);
+	return unspent;
+}
+
+static void resume_turn(int which, bool movable, bool peer_movable)
+{
+	pid_t blocker = 0;
+	int tries;
+
+	check(!pin(target));
+	if (movable || peer_movable)
+		blocker = occupy_spare();
+	for (tries = 0; tries < 3; tries++) {
+		if (resume_trial(which, movable, peer_movable))
+			break;
+		/* Retry a slow RR trial with fresh, initially pinned children. */
+		policy(0, SCHED_OTHER, 0);
+		check(!pin(target));
+	}
+	if (blocker)
+		release_spare(blocker);
+	if (tries == 3)
+		_exit(KSFT_SKIP);
+}
+
+enum change { SAME_POLICY, SAME_MASK, SAME_RT_PRIO, LOWER, RAISE };
+
+static void fifo_order(bool movable, bool peer_movable)
+{
+	bool mixed = movable != peer_movable;
+	enum change change, last = mixed ? LOWER : RAISE;
+	pid_t blocker = 0;
+
+	check(!pin(target));
+	if (movable || peer_movable)
+		blocker = occupy_spare();
+	/* The mixed cases below exercise competing head insertions. */
+	for (change = mixed ? LOWER : SAME_POLICY; change <= last; change++) {
+		int prio = change == LOWER ? 55 : change == RAISE ? 45 : 50;
+		int peer_prio = mixed && movable ? 55 : 50;
+		struct waiter a = waiter(SCHED_FIFO, prio, 1, movable);
+		struct waiter b = waiter(SCHED_FIFO, peer_prio, 2, peer_movable);
+		cpu_set_t mask;
+
+		shared->first = 0;
+		policy(0, SCHED_FIFO, 80);
+		/* At equal priority A starts first. Otherwise B is already waiting. */
+		wake_waiter(prio == 50 ? a : b);
+		/* B's old head position must not override A's new one. */
+		if (peer_prio == 55)
+			head_to_tail(b.pid);
+		wake_waiter(prio == 50 ? b : a);
+		if (change == SAME_MASK) {
+			check(!sched_getaffinity(a.pid, sizeof(mask), &mask));
+			check(!sched_setaffinity(a.pid, sizeof(mask), &mask));
+		} else if (change == SAME_POLICY) {
+			policy(a.pid, SCHED_FIFO, 50);
+			policy(a.pid, SCHED_FIFO | SCHED_RESET_ON_FORK, 50);
+			check(syscall(SYS_sched_getscheduler, a.pid) ==
+			      (SCHED_FIFO | SCHED_RESET_ON_FORK));
+		} else if (change == SAME_RT_PRIO) {
+			/* Keep A queued for both changes so no RR slice can expire. */
+			policy(a.pid, SCHED_RR, 50);
+			check(syscall(SYS_sched_getscheduler, a.pid) == SCHED_RR);
+			policy(a.pid, SCHED_FIFO, 50);
+			check(syscall(SYS_sched_getscheduler, a.pid) == SCHED_FIFO);
+		} else {
+			policy(a.pid, SCHED_FIFO, 50);
+		}
+		check(!shared->first);
+		policy(0, SCHED_OTHER, 0);
+		finish_waiter(a);
+		finish_waiter(b);
+		check(shared->first == (change == RAISE ? 2 : 1));
+	}
+	if (mixed) {
+		struct waiter a = waiter(SCHED_FIFO, 55, 1, movable);
+		struct waiter b = waiter(SCHED_FIFO, 55, 2, peer_movable);
+
+		/*
+		 * Both queues get a head insertion. Lower A last so it must
+		 * run first, regardless of which queue holds it.
+		 */
+		shared->first = 0;
+		policy(0, SCHED_FIFO, 80);
+		wake_waiter(b);
+		wake_waiter(a);
+		policy(b.pid, SCHED_FIFO, 50);
+		policy(a.pid, SCHED_FIFO, 50);
+		check(!shared->first);
+		policy(0, SCHED_OTHER, 0);
+		finish_waiter(a);
+		finish_waiter(b);
+		check(shared->first == 1);
+	}
+	if (blocker)
+		release_spare(blocker);
 }
 
 static void timer_slack(void)
@@ -238,7 +678,7 @@ static void rt_limit(bool remote)
 		_exit(KSFT_FAIL);
 	}
 	if (remote) {
-		wait_step(1);
+		wait_value(&shared->step, 1);
 		usleep(50000);
 		check(!prlimit(pid, RLIMIT_RTTIME, &limit, NULL));
 	}
@@ -246,20 +686,73 @@ static void rt_limit(bool remote)
 	check(shared->soft && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
 }
 
-static void run(enum test test)
+/* A disabled sched_yield() succeeds without giving a peer its turn. */
+static bool needs_yield(enum test test)
+{
+	switch (test) {
+	case FIFO_RESUME:
+	case RR_RESUME:
+	case FIFO_RESUME_MOVABLE:
+	case RR_RESUME_MOVABLE:
+	case FIFO_RESUME_OVER_PINNED:
+	case RR_RESUME_OVER_PINNED:
+	case FIFO_RESUME_OVER_MOVABLE:
+	case RR_RESUME_OVER_MOVABLE:
+	case FIFO_TAKEOVER:
+	case FIFO_REORDER:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static void run(enum test test, bool yield_enabled)
 {
 	int64_t end = now_ms() + 5000;
 	int status;
 	pid_t pid;
 
+	if (test >= FIFO_RESUME_MOVABLE && test <= RR_WAKE_MOVABLE && spare < 0) {
+		ksft_test_result_skip("%s requires three CPUs\n", names[test]);
+		return;
+	}
+	if (!yield_enabled && needs_yield(test)) {
+		ksft_test_result_skip("%s requires nonzero kernel.yield_type\n", names[test]);
+		return;
+	}
 	shared->step = 0;
 	shared->soft = 0;
+	shared->busy = 0;
+	shared->first = 0;
+	shared->turns = 0;
+	shared->stop = 0;
 	pid = spawn();
 	if (pid < 0)
 		ksft_exit_fail_perror("fork");
 	if (!pid) {
-		if (test == RR_ROTATE)
-			rr();
+		if (test == RR_ROTATE || test == RR_WAKE_MOVABLE)
+			rr(test == RR_WAKE_MOVABLE);
+		else if (test == RT_INTERVAL)
+			rt_interval();
+		else if (test == FIFO_RESUME || test == RR_RESUME)
+			resume_turn(test == FIFO_RESUME ? SCHED_FIFO : SCHED_RR, false, false);
+		else if (test == FIFO_RESUME_MOVABLE || test == RR_RESUME_MOVABLE)
+			resume_turn(test == FIFO_RESUME_MOVABLE ? SCHED_FIFO : SCHED_RR,
+				    true, true);
+		else if (test == FIFO_RESUME_OVER_PINNED || test == RR_RESUME_OVER_PINNED)
+			resume_turn(test == FIFO_RESUME_OVER_PINNED ? SCHED_FIFO : SCHED_RR,
+				    true, false);
+		else if (test == FIFO_RESUME_OVER_MOVABLE || test == RR_RESUME_OVER_MOVABLE)
+			resume_turn(test == FIFO_RESUME_OVER_MOVABLE ? SCHED_FIFO : SCHED_RR,
+				    false, true);
+		else if (test == FIFO_ORDER || test == FIFO_ORDER_MOVABLE)
+			fifo_order(test == FIFO_ORDER_MOVABLE, test == FIFO_ORDER_MOVABLE);
+		else if (test == FIFO_LOWER_OVER_PINNED || test == FIFO_LOWER_OVER_MOVABLE)
+			fifo_order(test == FIFO_LOWER_OVER_PINNED, test == FIFO_LOWER_OVER_MOVABLE);
+		else if (test == FIFO_TAKEOVER)
+			fifo_takeover();
+		else if (test == FIFO_REORDER)
+			fifo_reorder();
 		else if (test == TIMER_SLACK)
 			timer_slack();
 		else if (test == RT_LIMIT || test == RT_PRLIMIT)
@@ -272,7 +765,10 @@ static void run(enum test test)
 	/* A stuck test cannot starve this controller on a separate vCPU. */
 	while (now_ms() < end) {
 		if (waitpid(pid, &status, WNOHANG) == pid) {
-			ksft_test_result(status == 0, "%s\n", names[test]);
+			if (WIFEXITED(status) && WEXITSTATUS(status) == KSFT_SKIP)
+				ksft_test_result_skip("%s exceeded timing window\n", names[test]);
+			else
+				ksft_test_result(status == 0, "%s\n", names[test]);
 			return;
 		}
 		usleep(5000);
@@ -298,8 +794,10 @@ int main(void)
 {
 	const char *opt = getenv("LFBMQ_RT_DISPOSABLE_VM");
 	int control = -1;
+	int yield_type = 0;
 	unsigned int i;
 	cpu_set_t mask;
+	FILE *f;
 
 	ksft_print_header();
 	if (!opt || strcmp(opt, "1") || !virtual_machine())
@@ -314,6 +812,8 @@ int main(void)
 			continue;
 		if (control < 0)
 			control = i;
+		else if (target != control)
+			spare = target;
 		target = i;
 	}
 	if (control < 0 || control == target)
@@ -325,9 +825,15 @@ int main(void)
 	if (shared == MAP_FAILED)
 		ksft_exit_fail_perror("mmap");
 
+	f = fopen("/proc/sys/kernel/yield_type", "r");
+	if (f) {
+		if (fscanf(f, "%d", &yield_type) != 1)
+			yield_type = 0;
+		fclose(f);
+	}
 	ksft_set_plan(ARRAY_SIZE(names));
 	ksft_print_msg("control CPU %d, RT CPU %d\n", control, target);
 	for (i = 0; i < ARRAY_SIZE(names); i++)
-		run(i);
+		run(i, yield_type != 0);
 	ksft_finished();
 }
