@@ -69,6 +69,9 @@ An uncontested pick or an exhausted set of ordinary waiters resets the
 budget. This offers progress under contention without promising
 proportional shares or a wall-clock latency bound.
 User SCHED_IDLE ranks below every ordinary task and above the idle thread.
+It earns no ordinary service turns. When selecting an idle-policy peer,
+the picker waits for a busy rank lock so local tasks cannot repeatedly
+bypass an eligible global waiter.
 
 Queue ownership
 ---------------
