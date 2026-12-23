@@ -4038,6 +4038,8 @@ void wake_up_new_task(struct task_struct *p)
 
 	raw_spin_lock_irqsave(&p->pi_lock, flags);
 
+	/* rseq_fork() copied the parent's IDs after the initial CPU assignment. */
+	rseq_sched_set_ids_changed(p);
 	wakeup_check_affinity(p);
 	this_cpu_inc(alt_nr_running);
 	trace_sched_wakeup_new(p);
@@ -4678,7 +4680,7 @@ context_switch(struct rq *rq, struct task_struct *prev,
 	 * Tell rseq that the task was scheduled in. Must be after
 	 * switch_mm_cid() to get the TIF flag set.
 	 */
-	rseq_sched_switch_event(prev);
+	rseq_sched_switch_event(next);
 
 	prepare_lock_switch(rq, next);
 
