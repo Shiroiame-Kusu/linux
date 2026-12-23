@@ -305,6 +305,11 @@ static void __setscheduler_params(struct task_struct *p,
 	 */
 	if (fair_policy(policy))
 		p->static_prio = NICE_TO_PRIO(attr->sched_nice);
+#ifdef CONFIG_SCHED_BMQ
+	/* A runnable NORMAL task can enter BATCH without another wakeup. */
+	if (policy == SCHED_BATCH)
+		p->boost_prio = max(p->boost_prio, 0);
+#endif
 #endif /* CONFIG_SCHED_ALT */
 
 	/* rt-policy tasks do not have a timerslack */
